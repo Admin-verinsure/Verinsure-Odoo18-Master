@@ -220,16 +220,7 @@ class AkahuOAuthController(http.Controller):
             len(option_values),
             wizard.id,
         )
-        view_id = request.env.ref('nz_bank_reconciliation.view_akahu_oauth_account_select_wizard_form')
-        return {
-            'type': 'ir.actions.act_window',
-            'res_model': 'akahu.oauth.account.select.wizard',
-            'res_id': wizard.id,
-            'view_mode': 'form',
-            'view_id': view_id.id if view_id else False,
-            'target': 'new',
-            'context': {'default_credential_id': credential.id},
-        }
+        return redirect('/web#id=%s&model=akahu.oauth.account.select.wizard&view_type=form' % wizard.id)
 
     def _render_message(self, title, message):
         body = '<html><body><h3>%s</h3><p>%s</p><p><a href="/web">Return to Odoo</a></p></body></html>' % (

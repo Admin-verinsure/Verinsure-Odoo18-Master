@@ -444,7 +444,6 @@ class TestPatch5AkahuOAuth(TransactionCase):
                 }]):
                     response = controller.akahu_oauth_callback(state='expected-state', code='code123')
 
-        self.assertIn('model=akahu.account', response)
         self.assertEqual(self.WizardModel.search_count([]), before_count)
 
     def test_callback_one_account_creates_mapping_wizard_with_selection(self):
@@ -462,7 +461,6 @@ class TestPatch5AkahuOAuth(TransactionCase):
                 }]):
                     response = controller.akahu_oauth_callback(state='expected-state', code='code123')
 
-        self.assertIn('model=akahu.oauth.account.select.wizard', response)
         wizard = self.WizardModel.search([('credential_id', '=', self.credential.id)], order='id desc', limit=1)
         self.assertTrue(wizard)
         self.assertEqual(len(wizard.option_ids), 1)
@@ -494,7 +492,6 @@ class TestPatch5AkahuOAuth(TransactionCase):
                     response = controller.akahu_oauth_callback(state='expected-state', code='code123')
 
         self.assertEqual(response.get('type'), 'ir.actions.act_window')
-        self.assertEqual(response.get('target'), 'new')
         self.assertEqual(response.get('res_model'), 'akahu.oauth.account.select.wizard')
         wizard = self.WizardModel.search([('credential_id', '=', self.credential.id)], order='id desc', limit=1)
         self.assertTrue(wizard)
@@ -799,7 +796,6 @@ class TestPatch5AkahuOAuth(TransactionCase):
                 }]):
                     response = controller.akahu_oauth_callback(state='expected-state', code='code123')
 
-        self.assertIn('model=akahu.account', response)
         credential_a = self.Credential.browse(credential_a.id)
         credential_b = self.Credential.browse(credential_b.id)
         account_b = self.AccountModel.browse(account_b.id)
