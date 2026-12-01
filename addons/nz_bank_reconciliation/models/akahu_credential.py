@@ -729,7 +729,23 @@ class AkahuCredential(models.Model):
         access_token = data.get('access_token') or data.get('token') or data.get('user_token')
         if not access_token:
             raise UserError(_('Akahu token exchange did not return a user access token.'))
-        self._check_akahu_user_identity(access_token)
+
+        # Prefer identity from token exchange payload when available. This
+        # guarantees user-switch detection even if /me-style endpoints are
+        # unavailable or transiently failing.
+        payload_user = data.get('user')
+        user_payload = None
+        if isinstance(payload_user, dict):
+            user_payload = payload_user
+        elif isinstance(payload_user, str) and payload_user:
+            user_payload = {'user_id': payload_user}
+        else:
+            for key in ('_id', 'id', 'user_id'):
+                if data.get(key):
+                    user_payload = {key: data.get(key)}
+                    break
+
+        self._check_akahu_user_identity(access_token, user_payload=user_payload)
         return access_token
 
     def _fetch_oauth_accounts(self, user_access_token):

@@ -305,6 +305,50 @@ class AkahuSyncEngine(models.Model):
         vals.setdefault('ended_at', fields.Datetime.now())
         sync_run.sudo().write(vals)
 
+    def _refresh_live_account_status(self, akahu_account):
+        """
+        Refresh Akahu account status from live /accounts data before sync.
+
+        This protects scheduled sync from silently treating an account as ACTIVE
+        when it has become INACTIVE in Akahu (HTTP 200 with status change).
+        """
+        akahu_account.ensure_one()
+        credential = akahu_account.credential_id
+        data = credential._api_get(akahu_account._get_user_token(), '/accounts')
+        items = data.get('items') or []
+
+        matched = None
+        if akahu_account.akahu_account_id:
+            matched = next((item for item in items if item.get('_id') == akahu_account.akahu_account_id), None)
+            if not matched:
+                akahu_account.sudo().write({'akahu_status': 'DISCONNECTED'})
+                raise UserError(_(
+                    'Akahu account ID "%s" was not found in the response from Akahu. '
+                    'The account may have been disconnected.'
+                ) % akahu_account.akahu_account_id)
+        elif len(items) == 1:
+            matched = items[0]
+        elif len(items) == 0:
+            akahu_account.sudo().write({'akahu_status': 'DISCONNECTED'})
+            raise UserError(_('No accounts found for this User Token on Akahu.'))
+        else:
+            # Keep behavior safe and explicit when mapping is ambiguous.
+            raise UserError(_(
+                'This User Token grants access to %d Akahu accounts. '
+                'Set the Akahu Account ID before running sync.'
+            ) % len(items))
+
+        status = matched.get('status') or 'UNKNOWN'
+        vals = {
+            'akahu_status': status,
+            'akahu_account_id': matched.get('_id') or akahu_account.akahu_account_id,
+            'akahu_account_name': matched.get('name') or akahu_account.akahu_account_name,
+            'akahu_formatted_account': matched.get('formatted_account') or akahu_account.akahu_formatted_account,
+            'bank_name': (matched.get('connection') or {}).get('name') or akahu_account.bank_name,
+        }
+        akahu_account.sudo().write(vals)
+        return status
+
     # ── PUBLIC ENTRY POINTS ────────────────────────────────────────────────────
 
     @api.model
@@ -481,6 +525,13 @@ class AkahuSyncEngine(models.Model):
                 account_id = akahu_account.akahu_account_id
                 sync_run.sudo().write({'current_akahu_account_id': account_id or False})
 
+            live_status = self._refresh_live_account_status(akahu_account)
+            if live_status in ('INACTIVE', 'DISCONNECTED'):
+                raise UserError(_(
+                    'Account %s is %s on Akahu. '
+                    'The user must reconnect via the Akahu OAuth flow.'
+                ) % (akahu_account.name, live_status or 'INACTIVE'))
+
             account_changed = bool(
                 account_id
                 and state.current_akahu_account_id
@@ -501,12 +552,6 @@ class AkahuSyncEngine(models.Model):
 
             if not account_id:
                 raise UserError(_('Could not determine Akahu Account ID for %s') % akahu_account.name)
-
-            if akahu_account.akahu_status in ('INACTIVE', 'DISCONNECTED'):
-                raise UserError(_(
-                    'Account %s is %s on Akahu. '
-                    'The user must reconnect via the Akahu OAuth flow.'
-                ) % (akahu_account.name, akahu_account.akahu_status or 'INACTIVE'))
 
             path = '/accounts/%s/transactions' % account_id
             params = {}
