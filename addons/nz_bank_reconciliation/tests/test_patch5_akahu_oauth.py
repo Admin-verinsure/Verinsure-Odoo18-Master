@@ -282,6 +282,78 @@ class TestPatch5AkahuOAuth(TransactionCase):
         delete_mock.assert_called_once()
         self.assertEqual(self.credential.connection_status, 'error')
 
+    def test_user_switch_revokes_old_token_using_exchange_payload_identity(self):
+        class TokenResponse:
+            def __init__(self, token, user_id):
+                self.status_code = 200
+                self.text = '{"access_token": "%s", "user_id": "%s"}' % (token, user_id)
+                self._token = token
+                self._user_id = user_id
+
+            def json(self):
+                return {
+                    'access_token': self._token,
+                    'user_id': self._user_id,
+                }
+
+        class RevokeResponse:
+            status_code = 204
+            text = ''
+
+        with mock.patch.object(type(self.credential), '_fetch_akahu_current_user', side_effect=UserError('down')):
+            with mock.patch('requests.post', side_effect=[
+                TokenResponse('user_token_first', 'user_first_123'),
+                TokenResponse('user_token_second', 'user_second_456'),
+            ]):
+                with mock.patch('requests.delete', return_value=RevokeResponse()) as revoke_mock:
+                    first_token = self.credential._exchange_oauth_code('code_one', redirect_uri=self.credential.oauth_redirect_uri)
+                    self.credential.write({'user_access_token': first_token})
+
+                    with self.assertRaisesRegex(UserError, 'user identity changed'):
+                        self.credential._exchange_oauth_code('code_two', redirect_uri=self.credential.oauth_redirect_uri)
+
+        revoke_mock.assert_called_once()
+
+    def test_cron_sync_refreshes_live_status_and_blocks_inactive_accounts(self):
+        account = self._make_account('cron_inactive_live')
+        account.write({
+            'akahu_account_id': 'acc_live_inactive_1',
+            'akahu_status': 'ACTIVE',
+        })
+
+        sync_engine = self.env['akahu.sync.engine'].sudo()
+        calls = []
+
+        def fake_api_get(user_token, path, params=None):
+            calls.append(path)
+            if path == '/accounts':
+                return {
+                    'success': True,
+                    'items': [{
+                        '_id': 'acc_live_inactive_1',
+                        'name': 'Everyday',
+                        'formatted_account': '12-0000-0000015-00',
+                        'connection': {'name': 'ANZ'},
+                        'status': 'INACTIVE',
+                    }],
+                }
+            if path == '/accounts/acc_live_inactive_1/transactions':
+                self.fail('Transactions endpoint should not be called for INACTIVE account.')
+            return {'success': True, 'items': []}
+
+        with mock.patch.object(type(account), '_get_user_token', return_value='user_token_x'):
+            with mock.patch.object(type(self.credential), '_api_get', side_effect=fake_api_get):
+                sync_engine.cron_sync_all()
+
+        self.assertIn('/accounts', calls)
+        account = self.AccountModel.browse(account.id)
+        self.assertEqual(account.akahu_status, 'INACTIVE')
+        last_log = self.env['akahu.sync.log'].sudo().search([
+            ('akahu_account_id', '=', account.id),
+        ], order='id desc', limit=1)
+        self.assertTrue(last_log)
+        self.assertEqual(last_log.status, 'error')
+
     def test_failed_me_lookup_does_not_overwrite_valid_identity(self):
         self.credential._set_known_akahu_user_id('user_stable_001')
         with mock.patch.object(type(self.credential), '_fetch_akahu_current_user', side_effect=UserError('down')):
