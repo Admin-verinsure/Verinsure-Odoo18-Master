@@ -486,6 +486,8 @@ class TestPatch5AkahuOAuth(TransactionCase):
         self.assertEqual(self.credential.user_access_token, old_blob)
 
     def test_callback_handles_zero_accounts(self):
+        self.credential.write({'user_access_token': 'user_token_existing_before_zero_accounts'})
+        old_blob = self.credential.user_access_token
         controller = AkahuOAuthController()
         fake_request = self._mock_request(self._callback_state())
         before_count = self.WizardModel.search_count([])
@@ -493,10 +495,33 @@ class TestPatch5AkahuOAuth(TransactionCase):
         with mock.patch('odoo.addons.nz_bank_reconciliation.controllers.akahu_oauth.request', fake_request):
             with mock.patch.object(type(self.credential), '_exchange_oauth_code', return_value='user_token_x'):
                 with mock.patch.object(type(self.credential), '_fetch_oauth_accounts', return_value=[]):
-                    response = controller.akahu_oauth_callback(state='expected-state', code='code123')
+                    with mock.patch.object(type(self.credential), '_revoke_user_token', return_value=True) as revoke_mock:
+                        response = controller.akahu_oauth_callback(state='expected-state', code='code123')
 
         self.assertIn('did not return any connected accounts', response)
         self.assertEqual(self.WizardModel.search_count([]), before_count)
+        self.assertEqual(self.credential.user_access_token, old_blob)
+        revoke_mock.assert_not_called()
+
+    def test_callback_revokes_previous_token_after_successful_rotation(self):
+        self.credential.write({'user_access_token': 'user_token_old_callback'})
+        controller = AkahuOAuthController()
+        fake_request = self._mock_request(self._callback_state(flow_kind='reauthorize'))
+
+        with mock.patch('odoo.addons.nz_bank_reconciliation.controllers.akahu_oauth.request', fake_request):
+            with mock.patch.object(type(self.credential), '_exchange_oauth_code', return_value='user_token_new_callback'):
+                with mock.patch.object(type(self.credential), '_fetch_oauth_accounts', return_value=[{
+                    '_id': 'acc_rotate_1',
+                    'name': 'Everyday',
+                    'formatted_account': '12-0000-0000017-00',
+                    'connection': {'name': 'ANZ'},
+                    'status': 'ACTIVE',
+                }]):
+                    with mock.patch.object(type(self.credential), '_revoke_user_token', return_value=True) as revoke_mock:
+                        controller.akahu_oauth_callback(state='expected-state', code='code123')
+
+        self.assertEqual(self.credential._get_user_access_token(), 'user_token_new_callback')
+        revoke_mock.assert_called_once_with('user_token_old_callback')
 
     def test_callback_one_account_reuses_existing_mapping(self):
         account = self._make_account('reuse_one')
@@ -891,3 +916,33 @@ class TestPatch5AkahuOAuth(TransactionCase):
         self.assertEqual(action_b.get('res_model'), 'akahu.credential.replace.wizard')
         self.assertEqual(action_a.get('context', {}).get('default_credential_id'), self.credential.id)
         self.assertEqual(action_b.get('context', {}).get('default_credential_id'), credential_b.id)
+
+    def test_manual_refresh_updates_live_inactive_status(self):
+        account = self._make_account('manual_inactive_live')
+        account.write({
+            'akahu_account_id': 'acc_manual_inactive_1',
+            'akahu_status': 'ACTIVE',
+        })
+
+        def fake_api_get(user_token, path, params=None):
+            if path == '/accounts':
+                return {
+                    'success': True,
+                    'items': [{
+                        '_id': 'acc_manual_inactive_1',
+                        'name': 'Everyday',
+                        'formatted_account': '12-0000-0000016-00',
+                        'connection': {'name': 'ANZ'},
+                        'status': 'INACTIVE',
+                    }],
+                }
+            return {'success': True, 'items': []}
+
+        with mock.patch.object(type(account), '_get_user_token', return_value='user_token_x'):
+            with mock.patch.object(type(self.credential), '_api_get', side_effect=fake_api_get):
+                result = account.action_refresh_account_info()
+
+        account = self.AccountModel.browse(account.id)
+        self.assertEqual(account.akahu_status, 'INACTIVE')
+        self.assertEqual(result['params']['type'], 'warning')
+        self.assertTrue(result['params']['sticky'])

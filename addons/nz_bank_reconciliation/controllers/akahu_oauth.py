@@ -157,14 +157,14 @@ class AkahuOAuthController(http.Controller):
             request.session.pop(OAUTH_STATE_SESSION_KEY, None)
             return self._render_message(_('Akahu OAuth failed'), _('Missing authorization code in the callback.'))
 
+        previous_user_token = False
+        try:
+            previous_user_token = credential._get_user_access_token()
+        except Exception:
+            previous_user_token = False
+
         try:
             user_token = credential._exchange_oauth_code(code, redirect_uri=session_state.get('redirect_uri'))
-            credential.sudo().write({
-                'user_access_token': user_token,
-                'connection_status': 'ok',
-                'last_tested': fields.Datetime.now(),
-                'error_message': False,
-            })
             accounts = credential._fetch_oauth_accounts(user_token)
         except Exception as exc:
             safe_exc = _redact_secret(str(exc)[:256])
@@ -210,6 +210,22 @@ class AkahuOAuthController(http.Controller):
         if len(option_values) == 1 and wizard.option_ids:
             wizard.option_ids[0].write({'selected': True})
             wizard.write({'selected_option_id': wizard.option_ids[0].id})
+
+        credential.sudo().write({
+            'user_access_token': user_token,
+            'connection_status': 'ok',
+            'last_tested': fields.Datetime.now(),
+            'error_message': False,
+        })
+        if previous_user_token and previous_user_token != user_token:
+            try:
+                credential._revoke_user_token(previous_user_token)
+            except Exception as revoke_err:
+                _logger.warning(
+                    'Akahu OAuth callback token revoke failed for credential_id=%s: %s',
+                    credential.id,
+                    _redact_secret(str(revoke_err)[:256]),
+                )
 
         request.session.pop(OAUTH_STATE_SESSION_KEY, None)
         _logger.info(
