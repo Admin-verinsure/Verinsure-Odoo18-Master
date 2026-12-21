@@ -37,6 +37,14 @@ AKAHU_BASE_URL = 'https://api.akahu.io/v1'
 _MAX_RETRIES = 4
 _RETRY_BACKOFF = [1, 2, 4, 8]  # seconds between attempts
 
+
+class AkahuAPIError(UserError):
+    """Sanitized API failure that can safely be handled at an RPC boundary."""
+
+
+class AkahuAccountStatusError(UserError):
+    """Authoritative account status prevents synchronization."""
+
 # ---------------------------------------------------------------------------
 # Token encryption helpers
 # ---------------------------------------------------------------------------
@@ -369,6 +377,9 @@ class AkahuCredential(models.Model):
     connection_status = fields.Selection([
         ('untested', 'Not Tested'),
         ('ok', 'Connected'),
+        ('auth_failed', 'Authentication Failed'),
+        ('disconnected', 'Disconnected / Revoked'),
+        ('unknown', 'Connection Unverified'),
         ('error', 'Error'),
     ], string='Status', default='untested', readonly=True)
     last_tested = fields.Datetime(string='Last Tested', readonly=True)
@@ -553,23 +564,161 @@ class AkahuCredential(models.Model):
     def _invalidate_user_access(self, reason):
         self.ensure_one()
         safe_reason = reason or _('Akahu access was revoked or expired. Reconnect to resume sync.')
+        account_id = self.env.context.get('akahu_account_id')
+        token_scope = self.env.context.get('akahu_token_scope') or 'credential'
+        if token_scope == 'account' and account_id:
+            account = self.env['akahu.account'].sudo().browse(account_id).exists()
+            if account and account.credential_id == self:
+                account.write({
+                    'user_token': '',
+                    'api_connection_status': 'disconnected',
+                    'api_last_checked': fields.Datetime.now(),
+                    'status_error_code': False,
+                    'status_error_message': _redact_secret(safe_reason),
+                })
+            return
         self.sudo().write({
             'user_access_token': '',
-            'connection_status': 'error',
+            'connection_status': 'disconnected',
             'error_message': safe_reason,
+            'last_tested': fields.Datetime.now(),
         })
         linked_accounts = self.env['akahu.account'].sudo().search([
             ('credential_id', '=', self.id),
+            ('user_token', '=', False),
         ])
         if linked_accounts:
             linked_accounts.write({
                 'user_token': '',
-                'akahu_status': 'DISCONNECTED',
+                # The API authentication failure does not prove that the bank
+                # account itself is inactive. Keep the last API-confirmed
+                # status and mark it unverified until a successful /accounts.
+                'api_connection_status': 'disconnected',
+                'api_last_checked': fields.Datetime.now(),
+                'status_error_code': False,
+                'status_error_message': _redact_secret(safe_reason),
             })
         self.env['ir.config_parameter'].sudo().set_param(
             'akahu.credential.%s.user_id' % self.id,
             '',
         )
+
+    def _api_call_scope_accounts(self):
+        self.ensure_one()
+        scope = self.env.context.get('akahu_token_scope') or 'credential'
+        if scope == 'pending':
+            return self.env['akahu.account'].sudo().browse()
+        account_id = self.env.context.get('akahu_account_id')
+        if scope == 'account' and account_id:
+            account = self.env['akahu.account'].sudo().browse(account_id).exists()
+            return account if account and account.credential_id == self else self.env['akahu.account']
+        if scope == 'account':
+            return self.env['akahu.account']
+        return self.env['akahu.account'].sudo().search([
+            ('credential_id', '=', self.id), ('user_token', '=', False),
+        ])
+
+    def _mark_api_connection_failure(self, status, status_code=False, message=False):
+        """Record API diagnostics without changing the last confirmed bank status."""
+        self.ensure_one()
+        safe_message = _redact_secret(str(message or _('Akahu status could not be verified.'))[:256])
+        now = fields.Datetime.now()
+        scope = self.env.context.get('akahu_token_scope') or 'credential'
+        if scope == 'pending':
+            return
+        if scope != 'account':
+            self.sudo().write({
+                'connection_status': status,
+                'last_tested': now,
+                'error_message': safe_message,
+            })
+        accounts = self._api_call_scope_accounts()
+        if accounts:
+            accounts.write({
+                'api_connection_status': status,
+                'api_last_checked': now,
+                'status_error_code': int(status_code) if status_code else False,
+                'status_error_message': safe_message,
+            })
+
+    def _mark_api_connection_success(self):
+        """Record transport success; only authoritative /accounts updates Akahu status."""
+        self.ensure_one()
+        now = fields.Datetime.now()
+        scope = self.env.context.get('akahu_token_scope') or 'credential'
+        if scope == 'pending':
+            return
+        if scope != 'account':
+            self.sudo().write({
+                'connection_status': 'ok',
+                'last_tested': now,
+                'error_message': False,
+            })
+            # A successful request with the shared token resolves a previous
+            # shared authentication failure, without claiming to have
+            # re-verified each account's bank status.
+            recovered = self._api_call_scope_accounts().filtered(
+                lambda account: account.api_connection_status in ('auth_failed', 'disconnected')
+            )
+            recovered.write({
+                'api_connection_status': 'connected',
+                'api_last_checked': now,
+                'status_error_code': False,
+                'status_error_message': False,
+            })
+        account_id = self.env.context.get('akahu_account_id')
+        accounts = self.env['akahu.account'].sudo().browse(account_id).exists() if account_id else self.env['akahu.account'].sudo().browse()
+        accounts = accounts.filtered(lambda account: account.credential_id.id == self.id)
+        if accounts:
+            accounts.write({
+                'api_connection_status': 'connected',
+                'api_last_checked': now,
+                'status_error_code': False,
+                'status_error_message': False,
+            })
+
+    def _handle_api_http_error(self, response, path=None, method=None):
+        """Classify documented Akahu HTTP responses without changing bank status."""
+        self.ensure_one()
+        code = response.status_code
+        if code == 401:
+            self._mark_api_connection_failure(
+                'auth_failed', code,
+                _('Akahu could not authenticate the request (HTTP 401). Check the User Access Token and App ID.'),
+            )
+            return AkahuAPIError(_(
+                'Akahu authentication failed (HTTP 401). The User Access Token may be expired or revoked. '
+                'Reconnect Akahu. Bank account status was preserved.'
+            ))
+        if code == 403:
+            self._mark_api_connection_failure(
+                'auth_failed', code,
+                _('Akahu denied the request (HTTP 403). Check App ID header, permissions and required scopes.'),
+            )
+            return AkahuAPIError(_(
+                'Akahu authorization failed (HTTP 403). Check App ID, permissions and required scopes. '
+                'Bank account status was preserved.'
+            ))
+        if code == 404:
+            self._mark_api_connection_failure(
+                'unknown', code, _('Akahu resource returned HTTP 404; bank account status was not verified.'),
+            )
+            return AkahuAPIError(_('Akahu resource not found (HTTP 404). Bank account status was preserved.'))
+        if code == 429:
+            self._mark_api_connection_failure('unknown', code, _('Akahu rate limit reached (HTTP 429); status not verified.'))
+            return False
+        if code >= 500:
+            self._mark_api_connection_failure(
+                'unknown', code, _('Akahu service error (HTTP %s); account status was not verified.') % code,
+            )
+            return AkahuAPIError(_('Akahu service error (HTTP %s). Account status was preserved; retry later.') % code)
+        if code >= 400:
+            self._mark_api_connection_failure('error', code, _('Akahu API error HTTP %s; status not verified.') % code)
+            return AkahuAPIError(_('Akahu API error (HTTP %s). Bank account status was preserved.') % code)
+        return False
+
+    def _record_api_transport_failure(self, message):
+        self._mark_api_connection_failure('unknown', False, message)
 
     def _set_known_akahu_user_id(self, user_id):
         self.ensure_one()
@@ -595,7 +744,9 @@ class AkahuCredential(models.Model):
         self.ensure_one()
         for path in ('/me', '/user', '/users/me'):
             try:
-                data = self._api_get(user_token_plain, path)
+                # Identity probing is optional and may use a pending OAuth
+                # token. Its errors must not overwrite live connection state.
+                data = self.with_context(akahu_token_scope='pending')._api_get(user_token_plain, path)
             except Exception:
                 continue
             if isinstance(data, dict):
@@ -617,21 +768,16 @@ class AkahuCredential(models.Model):
                 headers=self._get_headers(user_token_plain),
                 timeout=30,
             )
-        except requests.exceptions.RequestException as e:
-            _logger.warning(
-                'Akahu revoke failed for credential_id=%s: %s',
-                self.id,
-                _redact_secret(str(e)[:256]),
-            )
+        except requests.exceptions.RequestException:
+            _logger.warning('Akahu revoke failed due to a network error for credential_id=%s', self.id)
             return False
 
         if resp.status_code in (200, 202, 204, 404):
             return True
         _logger.warning(
-            'Akahu revoke returned HTTP %s for credential_id=%s: %s',
+            'Akahu revoke returned HTTP %s for credential_id=%s',
             resp.status_code,
             self.id,
-            _redact_secret((resp.text or '')[:256]),
         )
         return False
 
@@ -696,6 +842,7 @@ class AkahuCredential(models.Model):
         redirect_uri = redirect_uri or self._get_oauth_redirect_uri()
         app_secret = self._get_app_secret()
         if not app_secret:
+            self._mark_api_connection_failure('auth_failed', False, _('Akahu App Secret is missing.'))
             raise ValidationError(_('App Secret is required before exchanging the code.'))
 
         payload = {
@@ -711,15 +858,20 @@ class AkahuCredential(models.Model):
                 data=payload,
                 timeout=30,
             )
-        except requests.exceptions.RequestException as e:
-            raise UserError(_('Akahu token exchange failed: %s') % str(e))
+        except requests.exceptions.RequestException:
+            self._mark_api_connection_failure('unknown', False, _('Akahu OAuth token exchange network error.'))
+            raise UserError(_('Akahu OAuth token exchange failed due to a network error. Retry later.'))
 
         if resp.status_code >= 400:
-            raw = resp.text[:120] if resp.text else ''
-            safe_msg = _redact_secret(raw)
+            status = 'auth_failed' if resp.status_code in (400, 401, 403) else 'unknown' if resp.status_code >= 500 else 'error'
+            self._mark_api_connection_failure(
+                status,
+                resp.status_code,
+                _('Akahu OAuth token exchange failed (HTTP %s).') % resp.status_code,
+            )
             raise UserError(_(
-                'Akahu token exchange failed with HTTP %s. Detail: %s'
-            ) % (resp.status_code, safe_msg))
+                'Akahu OAuth token exchange failed (HTTP %s). Check the App ID, App Secret and OAuth configuration.'
+            ) % resp.status_code)
 
         try:
             data = resp.json()
@@ -750,7 +902,9 @@ class AkahuCredential(models.Model):
 
     def _fetch_oauth_accounts(self, user_access_token):
         self.ensure_one()
-        data = self._api_get(user_access_token, '/accounts')
+        # A newly exchanged token must not change existing credential status
+        # until the OAuth flow has actually accepted it.
+        data = self.with_context(akahu_token_scope='pending')._api_get(user_access_token, '/accounts')
         return data.get('items', [])
 
     # -------------------------------------------------------------------------
@@ -764,10 +918,15 @@ class AkahuCredential(models.Model):
         """
         self.ensure_one()
         if not user_token_plain:
-            raise UserError(_('Akahu is disconnected. Reconnect Akahu before making further requests.'))
+            self._mark_api_connection_failure('disconnected', False, _('No User Access Token is configured. Reconnect Akahu.'))
+            raise AkahuAPIError(_('Akahu is disconnected. Reconnect Akahu before making further requests.'))
+        app_token = self._get_app_token()
+        if not app_token or not app_token.startswith('app_token_'):
+            self._mark_api_connection_failure('auth_failed', False, _('Akahu App ID is missing or invalid.'))
+            raise AkahuAPIError(_('Akahu App ID is missing or invalid. Bank account status was preserved.'))
         return {
             'Authorization': 'Bearer %s' % user_token_plain,
-            'X-Akahu-Id': self._get_app_token(),
+            'X-Akahu-Id': app_token,
             'Content-Type': 'application/json',
         }
 
@@ -790,11 +949,17 @@ class AkahuCredential(models.Model):
                     json=json_body,
                     timeout=30,
                 )
-            except requests.exceptions.RequestException as e:
-                raise UserError(_('Akahu API connection failed: %s') % str(e))
+            except requests.exceptions.RequestException:
+                self._record_api_transport_failure(_('Akahu network error or timeout; status was not verified.'))
+                raise AkahuAPIError(_('Akahu network error or timeout. Bank account status was preserved; retry later.'))
+
+            api_error = self._handle_api_http_error(resp, path, method=method)
 
             if resp.status_code == 429:
-                retry_after = int(resp.headers.get('Retry-After', _RETRY_BACKOFF[attempt]))
+                try:
+                    retry_after = max(0, min(30, int(resp.headers.get('Retry-After', _RETRY_BACKOFF[attempt]))))
+                except (TypeError, ValueError):
+                    retry_after = _RETRY_BACKOFF[attempt]
                 _logger.warning(
                     'Akahu API rate-limited (429) on %s %s. '
                     'Waiting %ds before retry %d/%d.',
@@ -806,45 +971,27 @@ class AkahuCredential(models.Model):
                 )
                 time.sleep(retry_after)
                 continue
-
-            if resp.status_code == 401:
-                self._invalidate_user_access(_(
-                    'Akahu access was revoked or the user token expired. Reconnect to resume sync.'
-                ))
-                raise UserError(_(
-                    'Akahu authentication failed (401). '
-                    'The access was revoked or expired. Reconnect Akahu to continue.'
-                ))
-            if resp.status_code == 404:
-                raise UserError(_(
-                    'Akahu resource not found (404). The account may have been disconnected or removed.'
-                ))
-            if resp.status_code == 403:
-                raise UserError(_(
-                    'Akahu permission denied (403). '
-                    'Your app may be missing required scopes.'
-                ))
-            if resp.status_code >= 400:
-                raw = resp.text[:120] if resp.text else ''
-                safe_msg = _redact_secret(raw)
-                raise UserError(_(
-                    'Akahu API error %s. Please check your credentials and try again. '
-                    'Detail: %s'
-                ) % (resp.status_code, safe_msg))
+            if api_error:
+                raise api_error
 
             if not resp.text:
+                self._mark_api_connection_success()
                 return {'success': True}
 
             try:
                 data = resp.json()
             except ValueError:
-                raise UserError(_('Akahu API returned a non-JSON success response.'))
+                self._mark_api_connection_failure('error', resp.status_code, _('Akahu returned a non-JSON success response.'))
+                raise AkahuAPIError(_('Akahu API returned a non-JSON success response.'))
 
-            if not data.get('success'):
-                raise UserError(_('Akahu returned success=false. Check the server logs for details.'))
+            if not isinstance(data, dict) or not data.get('success'):
+                self._mark_api_connection_failure('error', resp.status_code, _('Akahu returned success=false.'))
+                raise AkahuAPIError(_('Akahu returned success=false. Check the server logs for details.'))
+            self._mark_api_connection_success()
             return data
 
-        raise UserError(_(
+        self._mark_api_connection_failure('unknown', 429, _('Akahu rate limit persisted after retries; status was not verified.'))
+        raise AkahuAPIError(_(
             'Akahu API rate limit exceeded for %s %s after %d retries. '
             'The operation will be retried later.'
         ) % (method, path, _MAX_RETRIES))
@@ -872,11 +1019,17 @@ class AkahuCredential(models.Model):
                     params=params or {},
                     timeout=30,
                 )
-            except requests.exceptions.RequestException as e:
-                raise UserError(_('Akahu API connection failed: %s') % str(e))
+            except requests.exceptions.RequestException:
+                self._record_api_transport_failure(_('Akahu network error or timeout; status was not verified.'))
+                raise AkahuAPIError(_('Akahu network error or timeout. Bank account status was preserved; retry later.'))
+
+            api_error = self._handle_api_http_error(resp, path, method='GET')
 
             if resp.status_code == 429:
-                retry_after = int(resp.headers.get('Retry-After', _RETRY_BACKOFF[attempt]))
+                try:
+                    retry_after = max(0, min(30, int(resp.headers.get('Retry-After', _RETRY_BACKOFF[attempt]))))
+                except (TypeError, ValueError):
+                    retry_after = _RETRY_BACKOFF[attempt]
                 _logger.warning(
                     'Akahu API rate-limited (429) on %s. '
                     'Waiting %ds before retry %d/%d.',
@@ -887,43 +1040,22 @@ class AkahuCredential(models.Model):
                 )
                 time.sleep(retry_after)
                 continue
+            if api_error:
+                raise api_error
 
-            if resp.status_code == 401:
-                self._invalidate_user_access(_(
-                    'Akahu access was revoked or the user token expired. Reconnect to resume sync.'
-                ))
-                raise UserError(_(
-                    'Akahu authentication failed (401). '
-                    'The access was revoked or expired. Reconnect Akahu to continue.'
-                ))
-            if resp.status_code == 404:
-                raise UserError(_(
-                    'Akahu resource not found (404). The account may have been disconnected or removed.'
-                ))
-            if resp.status_code == 403:
-                raise UserError(_(
-                    'Akahu permission denied (403). '
-                    'Your app may be missing required scopes.'
-                ))
-            if resp.status_code >= 400:
-                # SEC-04 FIX: Sanitise the error body before showing it in the
-                # UI.  We truncate to 120 chars and redact any token-shaped
-                # strings via the shared _redact_secret() helper (VNZ-19) to
-                # prevent accidental credential leakage through Akahu's error
-                # payloads.
-                raw = resp.text[:120] if resp.text else ''
-                safe_msg = _redact_secret(raw)
-                raise UserError(_(
-                    'Akahu API error %s. Please check your credentials and try again. '
-                    'Detail: %s'
-                ) % (resp.status_code, safe_msg))
-
-            data = resp.json()
-            if not data.get('success'):
-                raise UserError(_('Akahu returned success=false. Check the server logs for details.'))
+            try:
+                data = resp.json()
+            except ValueError:
+                self._mark_api_connection_failure('error', resp.status_code, _('Akahu returned a non-JSON success response.'))
+                raise AkahuAPIError(_('Akahu API returned a non-JSON success response.'))
+            if not isinstance(data, dict) or not data.get('success'):
+                self._mark_api_connection_failure('error', resp.status_code, _('Akahu returned success=false.'))
+                raise AkahuAPIError(_('Akahu returned success=false. Check the server logs for details.'))
+            self._mark_api_connection_success()
             return data
 
-        raise UserError(_(
+        self._mark_api_connection_failure('unknown', 429, _('Akahu rate limit persisted after retries; status was not verified.'))
+        raise AkahuAPIError(_(
             'Akahu API rate limit exceeded for %s after %d retries. '
             'The sync run will be retried on the next cron schedule.'
         ) % (path, _MAX_RETRIES))
@@ -951,9 +1083,9 @@ class AkahuCredential(models.Model):
             if not plain_token:
                 raise ValidationError(_('App Token is required.'))
             if not user_token:
-                if self.connection_status == 'error':
-                    raise UserError(self.error_message or _('Akahu is disconnected. Reconnect to resume sync.'))
-                raise ValidationError(_('User Access Token is required.'))
+                message = self.error_message or _('User Access Token is missing. Connect Akahu via OAuth to resume sync.')
+                self._mark_api_connection_failure('disconnected', False, message)
+                raise AkahuAPIError(message)
             if not plain_token.startswith('app_token_'):
                 raise ValidationError(_('App Token must start with "app_token_"'))
 
@@ -962,7 +1094,7 @@ class AkahuCredential(models.Model):
             # Identity discovery can encounter a 401 and invalidate access.
             # Never overwrite that state with Connected afterwards.
             if not self._get_user_access_token():
-                raise UserError(self.error_message or _('Akahu is disconnected. Reconnect to resume sync.'))
+                raise AkahuAPIError(self.error_message or _('Akahu is disconnected. Reconnect to resume sync.'))
             count = len(data.get('items', []))
             message = _('Connected! Found %d account(s) on Akahu.') % count
             notif_type = 'success'
@@ -982,15 +1114,21 @@ class AkahuCredential(models.Model):
                     'type': notif_type,
                 }
             }
-        except Exception as e:
+        except (AkahuAPIError, ValidationError) as e:
             # VNZ-19 FIX: this write bypassed _redact_secret() entirely,
             # unlike the _api_get() error path above — a raw exception
             # string (which can echo back request/response content) was
             # stored as-is. Apply the same redaction helper for consistency.
+            safe_message = _redact_secret(str(e)[:256])
+            state = self.connection_status
+            if state not in ('auth_failed', 'disconnected', 'unknown', 'error'):
+                state = 'auth_failed' if isinstance(e, ValidationError) else 'error'
+            if isinstance(e, ValidationError):
+                self._mark_api_connection_failure(state, False, safe_message)
             self.write({
-                'connection_status': 'error',
+                'connection_status': state,
                 'last_tested': fields.Datetime.now(),
-                'error_message': _redact_secret(str(e)[:256]),
+                'error_message': safe_message,
             })
             # A raised RPC exception rolls back the invalidation and these
             # writes. Return normally so Odoo commits the disconnected state.

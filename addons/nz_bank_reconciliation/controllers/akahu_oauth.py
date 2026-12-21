@@ -98,18 +98,9 @@ class AkahuOAuthController(http.Controller):
 
         event = (kwargs.get('event') or '').upper()
         if event == 'REVOKE':
-            credential = request.env['akahu.credential'].sudo().browse(session_state.get('credential_id') if session_state else False).exists()
-            request.session.pop(OAUTH_STATE_SESSION_KEY, None)
-            if credential:
-                credential.sudo().write({
-                    'user_access_token': '',
-                    'connection_status': 'error',
-                    'error_message': _('Akahu access was revoked by the user. Reconnect to resume sync.'),
-                })
-                credential.env['akahu.account'].sudo().search([
-                    ('credential_id', '=', credential.id),
-                ]).write({'user_token': '', 'akahu_status': 'DISCONNECTED'})
-            return self._render_message(_('Akahu access revoked'), _('Your Akahu connection was revoked. Reconnect to resume bank sync.'))
+            # A public GET with an event parameter is not authenticated proof
+            # of revocation, even if a browser has a pending OAuth session.
+            return self._render_message(_('Akahu event received'), _('Verify the connection in Odoo before changing credentials.'))
 
         if not session_state:
             return self._render_message(_('Akahu OAuth failed'), _('No pending OAuth session was found. Please try again from Odoo.'))
@@ -164,10 +155,10 @@ class AkahuOAuthController(http.Controller):
             previous_user_token = False
 
         try:
-            user_token = credential._exchange_oauth_code(code, redirect_uri=session_state.get('redirect_uri'))
+            user_token = credential.with_context(akahu_token_scope='pending')._exchange_oauth_code(code, redirect_uri=session_state.get('redirect_uri'))
             accounts = credential._fetch_oauth_accounts(user_token)
         except Exception as exc:
-            safe_exc = _redact_secret(str(exc)[:256])
+            safe_exc = _('Token exchange or account retrieval failed; check Akahu OAuth configuration.')
             _logger.warning(
                 'Akahu OAuth callback failed for credential_id=%s company_id=%s flow_kind=%s: %s',
                 credential.id,
@@ -175,11 +166,12 @@ class AkahuOAuthController(http.Controller):
                 session_state.get('flow_kind') or 'connect',
                 safe_exc,
             )
-            credential.sudo().write({
-                'connection_status': 'error',
-                'last_tested': fields.Datetime.now(),
-                'error_message': safe_exc,
-            })
+            if not previous_user_token:
+                credential.sudo().write({
+                    'connection_status': 'error',
+                    'last_tested': fields.Datetime.now(),
+                    'error_message': safe_exc,
+                })
             request.session.pop(OAUTH_STATE_SESSION_KEY, None)
             return self._render_message(_('Akahu OAuth failed'), _('Akahu OAuth completed but the token exchange or account retrieval failed.'))
 
@@ -195,13 +187,38 @@ class AkahuOAuthController(http.Controller):
                 'bank_name': item.get('connection', {}).get('name') or '',
                 'account_name': item.get('name') or '',
                 'formatted_account': item.get('formatted_account') or '',
-                'akahu_status': item.get('status') or 'UNKNOWN',
+                'akahu_status': item.get('status') if item.get('status') in ('ACTIVE', 'INACTIVE') else 'UNKNOWN',
                 'selected': len(option_values) == 0,
             }))
         if not option_values:
             request.session.pop(OAUTH_STATE_SESSION_KEY, None)
             return self._render_message(_('Akahu OAuth failed'), _('Akahu did not return any connected accounts for this token.'))
-
+        # A successful OAuth-backed /accounts response is authoritative for
+        # mapped bank statuses. Account rows absent from that successful list
+        # are disconnected; API failures never make this update path.
+        mapped_accounts = request.env['akahu.account'].sudo().search([
+            ('credential_id', '=', credential.id),
+            ('user_token', '=', False),
+        ])
+        returned_by_id = {item.get('_id'): item for item in accounts if item.get('_id')}
+        for mapped_account in mapped_accounts:
+            item = returned_by_id.get(mapped_account.akahu_account_id)
+            if item:
+                mapped_account.write({
+                    'akahu_status': item.get('status') if item.get('status') in ('ACTIVE', 'INACTIVE') else 'UNKNOWN',
+                    'api_connection_status': 'connected',
+                    'api_last_checked': fields.Datetime.now(),
+                    'status_last_checked': fields.Datetime.now(),
+                    'status_error_code': False,
+                    'status_error_message': False,
+                })
+            elif mapped_account.akahu_account_id:
+                mapped_account.write({
+                    'api_connection_status': 'unknown',
+                    'api_last_checked': fields.Datetime.now(),
+                    'status_error_code': False,
+                    'status_error_message': _('Account was absent from Akahu /accounts; verify the mapping and permissions.'),
+                })
         account_model = request.env['akahu.account'].sudo()
         wizard = request.env['akahu.oauth.account.select.wizard'].sudo().create({
             'credential_id': credential.id,

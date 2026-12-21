@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 from unittest import mock
+import zlib
+import requests
 
 from odoo import fields
 from odoo.tests import tagged
@@ -48,7 +50,7 @@ class TestPatch5AkahuOAuth(TransactionCase):
     def _make_account(self, suffix='base'):
         journal = self.JournalModel.create({
             'name': 'PATCH5 Journal %s' % suffix,
-            'code': ('P5%s' % suffix.upper())[:5],
+            'code': 'P%04X' % (zlib.crc32(suffix.encode()) % 65536),
             'type': 'bank',
             'company_id': self.company.id,
         })
@@ -142,6 +144,17 @@ class TestPatch5AkahuOAuth(TransactionCase):
         with mock.patch.object(type(self.credential), '_get_app_secret', return_value=''):
             with self.assertRaisesRegex(ValidationError, 'App Secret is required'):
                 self.credential._build_oauth_authorization_url('state123')
+
+    def test_bad_oauth_secret_does_not_expose_response(self):
+        account = self._make_account('oauth_bad_secret')
+        account.write({'akahu_status': 'ACTIVE'})
+        response = self._api_response(401, text='secret OAuth response body')
+        with mock.patch('requests.post', return_value=response):
+            with self.assertRaises(UserError) as raised:
+                self.credential._exchange_oauth_code('bad_code', redirect_uri=self.credential.oauth_redirect_uri)
+        self.assertNotIn('secret OAuth response body', str(raised.exception))
+        self.assertEqual(self.credential.connection_status, 'auth_failed')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
 
     def test_existing_encrypted_token_storage_is_reused(self):
         other_company = self.env['res.company'].sudo().create({'name': 'PATCH5 Other Company'})
@@ -280,7 +293,7 @@ class TestPatch5AkahuOAuth(TransactionCase):
                         self.credential._check_akahu_user_identity('user_token_new_identity')
 
         delete_mock.assert_called_once()
-        self.assertEqual(self.credential.connection_status, 'error')
+        self.assertEqual(self.credential.connection_status, 'disconnected')
 
     def test_user_switch_revokes_old_token_using_exchange_payload_identity(self):
         class TokenResponse:
@@ -370,12 +383,11 @@ class TestPatch5AkahuOAuth(TransactionCase):
         with mock.patch('odoo.addons.nz_bank_reconciliation.controllers.akahu_oauth.request', fake_request):
             response = controller.akahu_oauth_callback(state='expected-state', event='REVOKE')
 
-        self.assertIn('Akahu access revoked', response)
-        self.assertFalse(self.credential._get_user_access_token())
-        self.assertEqual(account.user_token, '')
-        self.assertEqual(account.akahu_status, 'DISCONNECTED')
+        self.assertIn('Akahu event received', response)
+        self.assertTrue(self.credential._get_user_access_token())
+        self.assertTrue(account.user_token)
 
-    def test_401_response_invalidates_user_access(self):
+    def test_401_response_preserves_user_access_token(self):
         self.credential.write({'user_access_token': 'user_token_stale'})
 
         class Response:
@@ -387,8 +399,201 @@ class TestPatch5AkahuOAuth(TransactionCase):
             with self.assertRaisesRegex(UserError, 'Akahu authentication failed'):
                 self.credential._api_get('user_token_stale', '/accounts')
 
-        self.assertFalse(self.credential._get_user_access_token())
-        self.assertEqual(self.credential.connection_status, 'error')
+        self.assertEqual(self.credential._get_user_access_token(), 'user_token_stale')
+        self.assertEqual(self.credential.connection_status, 'auth_failed')
+
+    def _api_response(self, status_code, payload=None, text=''):
+        class Response:
+            headers = {'Retry-After': '0'}
+
+            def __init__(self):
+                self.status_code = status_code
+                self.text = text or ('{"success": true}' if payload is not None else '')
+
+            def json(self):
+                if payload is None:
+                    raise ValueError('no JSON')
+                return payload
+        return Response()
+
+    def _valid_accounts_payload(self, account_id, status='ACTIVE'):
+        return {'success': True, 'items': [{
+            '_id': account_id,
+            'name': 'Everyday',
+            'formatted_account': '12-0000-0000001-00',
+            'connection': {'name': 'ANZ'},
+            'status': status,
+        }]}
+
+    def test_invalid_app_id_marks_auth_failed_not_bank_inactive(self):
+        account = self._make_account('bad_app')
+        account.write({'akahu_account_id': 'acc_bad_app', 'akahu_status': 'ACTIVE'})
+        self.credential.write({'app_token': 'bad_app_id', 'connection_status': 'ok'})
+        result = account.action_refresh_account_info()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertEqual(self.credential.connection_status, 'auth_failed')
+        self.assertEqual(account.api_connection_status, 'auth_failed')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+
+    def test_refresh_401_persists_auth_failure_and_preserves_bank_status(self):
+        account = self._make_account('refresh_401')
+        account.write({'akahu_account_id': 'acc_refresh_401', 'akahu_status': 'ACTIVE'})
+        response = self._api_response(401, text='{"message":"Unauthorized"}')
+        with mock.patch('requests.get', return_value=response):
+            result = account.action_refresh_account_info()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertTrue(result['params']['sticky'])
+        self.assertEqual(self.credential.connection_status, 'auth_failed')
+        self.assertTrue(self.credential._get_user_access_token())
+        self.assertEqual(account.api_connection_status, 'auth_failed')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertEqual(account.status_error_code, 401)
+
+    def test_refresh_403_marks_auth_failed_not_bank_inactive(self):
+        account = self._make_account('refresh_403')
+        account.write({'akahu_account_id': 'acc_refresh_403', 'akahu_status': 'ACTIVE'})
+        with mock.patch('requests.get', return_value=self._api_response(403, text='secret response body')):
+            result = account.action_refresh_account_info()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertEqual(self.credential.connection_status, 'auth_failed')
+        self.assertEqual(account.api_connection_status, 'auth_failed')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertNotIn('secret response body', self.credential.error_message or '')
+
+    def test_refresh_429_marks_unverified_not_inactive_and_retries(self):
+        account = self._make_account('refresh_429')
+        account.write({'akahu_account_id': 'acc_refresh_429', 'akahu_status': 'ACTIVE'})
+        with mock.patch('requests.get', return_value=self._api_response(429)) as get_mock:
+            with mock.patch('time.sleep'):
+                result = account.action_refresh_account_info()
+        self.assertEqual(get_mock.call_count, 4)
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertEqual(account.api_connection_status, 'unknown')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertEqual(account.status_error_code, 429)
+
+    def test_refresh_500_marks_unknown_not_inactive(self):
+        account = self._make_account('refresh_500')
+        account.write({'akahu_account_id': 'acc_refresh_500', 'akahu_status': 'ACTIVE'})
+        with mock.patch('requests.get', return_value=self._api_response(500, text='sensitive server body')):
+            result = account.action_refresh_account_info()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertEqual(account.api_connection_status, 'unknown')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertNotIn('sensitive server body', account.status_error_message or '')
+
+    def test_refresh_network_timeout_marks_unknown_not_inactive(self):
+        account = self._make_account('refresh_timeout')
+        account.write({'akahu_account_id': 'acc_refresh_timeout', 'akahu_status': 'ACTIVE'})
+        with mock.patch('requests.get', side_effect=requests.exceptions.Timeout('network timeout')):
+            result = account.action_refresh_account_info()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertEqual(account.api_connection_status, 'unknown')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+
+    def test_successful_refresh_after_auth_failure_restores_connected_and_live_status(self):
+        account = self._make_account('refresh_recover')
+        account.write({'akahu_account_id': 'acc_refresh_recover', 'akahu_status': 'ACTIVE'})
+        self.credential._invalidate_user_access('Previously revoked')
+        self.credential.write({'user_access_token': 'user_token_recovered'})
+        payload = self._valid_accounts_payload('acc_refresh_recover', 'INACTIVE')
+        with mock.patch('requests.get', return_value=self._api_response(200, payload=payload)):
+            result = account.action_refresh_account_info()
+        self.assertEqual(result['params']['type'], 'warning')
+        self.assertEqual(self.credential.connection_status, 'ok')
+        self.assertEqual(account.api_connection_status, 'connected')
+        self.assertEqual(account.akahu_status, 'INACTIVE')
+        self.assertFalse(account.status_error_message)
+
+    def test_auth_failure_does_not_mark_every_shared_account_inactive(self):
+        first = self._make_account('shared_api_a')
+        second = self._make_account('shared_api_b')
+        first.write({'akahu_account_id': 'acc_shared_a', 'akahu_status': 'ACTIVE'})
+        second.write({'akahu_account_id': 'acc_shared_b', 'akahu_status': 'INACTIVE'})
+        with mock.patch('requests.get', return_value=self._api_response(401)):
+            first.action_refresh_account_info()
+        self.assertEqual(first.akahu_status, 'ACTIVE')
+        self.assertEqual(second.akahu_status, 'INACTIVE')
+        self.assertEqual(first.api_connection_status, 'auth_failed')
+        self.assertEqual(second.api_connection_status, 'auth_failed')
+
+    def test_override_failure_does_not_change_shared_credential_or_other_account(self):
+        override = self._make_account('override_failure')
+        other = self._make_account('other_token')
+        override.write({'user_token': 'user_token_override', 'akahu_account_id': 'acc_override', 'akahu_status': 'ACTIVE'})
+        other.write({'akahu_account_id': 'acc_other', 'akahu_status': 'ACTIVE', 'api_connection_status': 'connected'})
+        self.credential.write({'connection_status': 'ok'})
+        with mock.patch('requests.get', return_value=self._api_response(401, text='private response body')):
+            result = override.action_refresh_account_info()
+        self.env.flush_all()
+        self.env.invalidate_all()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertNotIn('private response body', result['params']['message'])
+        self.assertEqual(override.api_connection_status, 'auth_failed')
+        self.assertTrue(override.user_token)
+        self.assertEqual(other.api_connection_status, 'connected')
+        self.assertEqual(self.credential.connection_status, 'ok')
+
+    def test_shared_auth_recovery_does_not_change_bank_status(self):
+        first = self._make_account('recover_first')
+        second = self._make_account('recover_second')
+        first.write({'akahu_account_id': 'acc_recover_first', 'akahu_status': 'ACTIVE'})
+        second.write({'akahu_account_id': 'acc_recover_second', 'akahu_status': 'INACTIVE'})
+        with mock.patch('requests.get', return_value=self._api_response(401)):
+            first.action_refresh_account_info()
+        payload = self._valid_accounts_payload('acc_recover_first')
+        with mock.patch('requests.get', return_value=self._api_response(200, payload=payload)):
+            first.action_refresh_account_info()
+        self.assertEqual(first.api_connection_status, 'connected')
+        self.assertEqual(second.api_connection_status, 'connected')
+        self.assertEqual(second.akahu_status, 'INACTIVE')
+
+    def test_missing_account_preserves_bank_status_and_cursor(self):
+        account = self._make_account('missing_account')
+        account.write({'akahu_account_id': 'acc_missing', 'akahu_status': 'ACTIVE', 'sync_cursor': 'cursor_unchanged'})
+        with mock.patch('requests.get', return_value=self._api_response(200, payload={'success': True, 'items': []})):
+            result = account.action_refresh_account_info()
+        self.assertEqual(result['params']['type'], 'warning')
+        self.assertEqual(account.api_connection_status, 'unknown')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertEqual(account.sync_cursor, 'cursor_unchanged')
+
+    def test_incomplete_sync_never_returns_success(self):
+        account = self._make_account('incomplete')
+        engine = self.env['akahu.sync.engine']
+        for result in ({'failed': 1}, {'skipped_lock': True}, {'skipped_disconnected': True}):
+            with mock.patch.object(type(engine), 'sync_account', return_value=result):
+                action = account.action_sync_transactions()
+            self.assertEqual(action['params']['type'], 'warning')
+
+    def test_candidate_oauth_token_failure_preserves_existing_connection(self):
+        account = self._make_account('oauth_candidate')
+        account.write({'api_connection_status': 'connected', 'akahu_status': 'ACTIVE'})
+        self.credential.write({'connection_status': 'ok'})
+        with mock.patch('requests.get', return_value=self._api_response(401)):
+            with self.assertRaises(UserError):
+                self.credential._fetch_oauth_accounts('user_token_bad_candidate')
+        self.assertEqual(self.credential.connection_status, 'ok')
+        self.assertEqual(account.api_connection_status, 'connected')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+
+    def test_manual_sync_auth_failure_returns_error_and_logs_no_success(self):
+        account = self._make_account('sync_401')
+        account.write({'akahu_account_id': 'acc_sync_401', 'akahu_status': 'ACTIVE'})
+        with mock.patch('requests.get', return_value=self._api_response(401)):
+            result = account.action_sync_transactions()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertEqual(account.api_connection_status, 'auth_failed')
+        sync_run = self.env['akahu.sync.run'].sudo().search([
+            ('journal_id', '=', account.journal_id.id),
+        ], order='id desc', limit=1)
+        self.assertEqual(sync_run.status, 'error')
+        sync_logs = self.env['akahu.sync.log'].sudo().search([
+            ('akahu_account_id', '=', account.id),
+        ])
+        self.assertTrue(sync_logs)
+        self.assertTrue(all(log.status == 'error' for log in sync_logs))
 
     def test_test_connection_uses_stored_token_not_oauth(self):
         with mock.patch.object(type(self.credential), '_api_get', return_value={'items': []}) as api_mock:
@@ -401,7 +606,7 @@ class TestPatch5AkahuOAuth(TransactionCase):
             'connection_status': 'ok',
         })
         account = self._make_account('persist401')
-        account.write({'user_token': 'user_token_revoked', 'akahu_status': 'ACTIVE'})
+        account.write({'akahu_status': 'ACTIVE'})
 
         class Response:
             status_code = 401
@@ -416,12 +621,10 @@ class TestPatch5AkahuOAuth(TransactionCase):
             self.assertTrue(result['params']['sticky'])
             self.env.flush_all()
             self.env.invalidate_all()
-            self.assertEqual(self.credential.connection_status, 'error')
-            self.assertFalse(self.credential._get_user_access_token())
-            self.assertEqual(account.akahu_status, 'DISCONNECTED')
-            self.assertFalse(account.user_token)
-
-            self.credential.action_test_connection()
+            self.assertEqual(self.credential.connection_status, 'auth_failed')
+            self.assertTrue(self.credential._get_user_access_token())
+            self.assertEqual(account.akahu_status, 'ACTIVE')
+            self.assertEqual(account.api_connection_status, 'auth_failed')
             self.env['akahu.sync.engine'].sudo().cron_sync_all()
             get_mock.assert_called_once()
 
@@ -454,7 +657,7 @@ class TestPatch5AkahuOAuth(TransactionCase):
             with mock.patch.object(type(self.credential), '_check_akahu_user_identity', side_effect=invalidate_identity):
                 result = self.credential.action_test_connection()
         self.assertEqual(result['params']['type'], 'danger')
-        self.assertEqual(self.credential.connection_status, 'error')
+        self.assertEqual(self.credential.connection_status, 'disconnected')
         self.assertFalse(self.credential.has_user_token)
 
     def test_empty_token_is_blocked_without_polling_but_new_oauth_token_is_allowed(self):
@@ -851,14 +1054,14 @@ class TestPatch5AkahuOAuth(TransactionCase):
         self.assertEqual(existing_account.akahu_account_id, 'acc_keep_existing')
         self.assertEqual(self.AccountModel.search_count([('credential_id', '=', self.credential.id), ('akahu_account_id', '=', 'acc_keep_valid')]), 0)
 
-    def test_sync_marks_account_disconnected_on_404(self):
+    def test_sync_404_preserves_bank_status(self):
         account = self._make_account('not_found')
-        account.write({'akahu_status': 'ACTIVE'})
-        sync_engine = self.env['akahu.sync.engine'].sudo()
-        with mock.patch.object(type(self.credential), '_api_get', side_effect=UserError('Akahu resource not found (404). The account may have been disconnected or removed.')):
-            result = sync_engine.sync_account(account, trigger_source='manual_account')
-        self.assertEqual(result.get('skipped_disconnected'), True)
-        self.assertEqual(account.akahu_status, 'DISCONNECTED')
+        account.write({'akahu_account_id': 'acc_not_found', 'akahu_status': 'ACTIVE'})
+        with mock.patch('requests.get', return_value=self._api_response(404)):
+            result = account.action_sync_transactions()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertEqual(account.api_connection_status, 'unknown')
+        self.assertEqual(account.akahu_status, 'ACTIVE')
 
     def test_token_exchange_failure_is_safe(self):
         controller = AkahuOAuthController()

@@ -41,6 +41,12 @@ class AkahuCredentialReplaceWizard(models.TransientModel):
             'error_message': False,
         }
         credential.write(vals)
+        self.env['akahu.account'].sudo().search([('credential_id', '=', credential.id)]).write({
+            'api_connection_status': 'untested',
+            'api_last_checked': False,
+            'status_error_code': False,
+            'status_error_message': False,
+        })
 
         return {
             'type': 'ir.actions.client',

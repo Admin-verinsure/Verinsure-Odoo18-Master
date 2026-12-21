@@ -26,6 +26,10 @@ class AkahuAccountReplaceTokenWizard(models.TransientModel):
         account = self.account_id.sudo()
         account.write({
             'user_token': self.new_user_token,
+            'api_connection_status': 'untested',
+            'api_last_checked': False,
+            'status_error_code': False,
+            'status_error_message': False,
         })
 
         return {

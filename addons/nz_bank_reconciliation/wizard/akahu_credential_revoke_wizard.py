@@ -173,7 +173,7 @@ class AkahuCredentialRevokeWizard(models.TransientModel):
             'app_token': '',
             'user_access_token': '',
             'app_secret': '',
-            'connection_status': 'untested',
+            'connection_status': 'disconnected',
             'error_message': (
                 'Credentials revoked by %s on %s. Re-enter tokens to resume sync.%s'
             ) % (
@@ -189,7 +189,13 @@ class AkahuCredentialRevokeWizard(models.TransientModel):
         # Also wipe all linked user tokens so sync cannot resume with stale tokens.
         # VNZ-09 FIX: user_token is also required=True — same False->NULL
         # problem — write empty string here too.
-        linked_accounts.write({'user_token': ''})
+        linked_accounts.write({
+            'user_token': '',
+            'api_connection_status': 'disconnected',
+            'api_last_checked': fields.Datetime.now(),
+            'status_error_code': False,
+            'status_error_message': _('Credentials were revoked locally; bank status was not re-verified.'),
+        })
 
         return {
             'type': 'ir.actions.client',
