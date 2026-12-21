@@ -75,6 +75,148 @@ class TestAkahuTransactionImportIdentity(TransactionCase):
     def _lines(self, account):
         return self.Line.search([('journal_id', '=', account.journal_id.id)])
 
+    def _migration(self, name):
+        path = Path(__file__).parents[1] / 'migrations' / '18.0.1.8.4' / name
+        spec = importlib.util.spec_from_file_location('akahu_test_%s' % name.replace('-', '_'), path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _run_read_only_preflight(self):
+        """Execute real preflight SELECTs on the isolated Odoo test DB, but no DDL."""
+        self.env.flush_all()
+        cr = self.env.cr
+
+        class SelectOnlyCursor:
+            constraint_query = False
+
+            def execute(self, query, params=None):
+                if 'FROM pg_constraint' in query:
+                    self.constraint_query = True
+                    return
+                self.constraint_query = False
+                if not query.lstrip().upper().startswith(('SELECT', 'WITH')):
+                    raise AssertionError('The test preflight must not execute schema DDL')
+                cr.execute(query, params)
+
+            def fetchone(self):
+                return cr.fetchone()
+
+            def fetchall(self):
+                return [] if self.constraint_query else cr.fetchall()
+
+        self._migration('pre-migrate.py').migrate(SelectOnlyCursor(), '18.0.1.8.3')
+
+    def test_migration_allows_unresolved_line_and_registry_without_changes(self):
+        account = self._account('migration_unknown')
+        tx = self._tx('trans_migration_unknown')
+        vals = self.Engine._map_transaction_to_statement_line(tx, account)
+        vals.update({
+            'akahu_source_account_id': False,
+            'akahu_account_id': False,
+            'akahu_connection_id': False,
+            'unique_import_id': 'akahu-trans_migration_unknown',
+        })
+        line = self.Line.create(vals)
+        identity = self.Identity.create({
+            'journal_id': account.journal_id.id,
+            'company_id': self.env.company.id,
+            'akahu_transaction_id': tx['_id'],
+            'statement_line_id': line.id,
+        })
+        fields_to_check = ['id', 'move_id', 'amount', 'date', 'payment_ref', 'statement_id',
+                           'is_reconciled', 'unique_import_id', 'akahu_transaction_id',
+                           'akahu_account_id', 'akahu_connection_id', 'akahu_source_account_id']
+        original_line = line.read(fields_to_check)
+        self._run_read_only_preflight()
+        self._run_read_only_preflight()
+        post_migration = self._migration('post-migrate.py')
+        post_migration.migrate(self.env.cr, '18.0.1.8.3')
+        post_migration.migrate(self.env.cr, '18.0.1.8.3')
+        identity.invalidate_recordset(['source_account_id', 'statement_line_id', 'akahu_transaction_id'])
+        line.invalidate_recordset(fields_to_check)
+        self.assertEqual(line.read(fields_to_check), original_line)
+        self.assertFalse(identity.source_account_id)
+        self.assertEqual(identity.statement_line_id, line)
+        self.assertEqual(identity.akahu_transaction_id, tx['_id'])
+
+    def test_migration_backfills_only_proven_registry_source_and_is_retry_safe(self):
+        account = self._account('migration_known')
+        tx = self._tx('trans_migration_known')
+        vals = self.Engine._map_transaction_to_statement_line(tx, account)
+        vals.update({'akahu_source_account_id': False, 'unique_import_id': 'akahu-trans_migration_known'})
+        line = self.Line.create(vals)
+        identity = self.Identity.create({
+            'journal_id': account.journal_id.id,
+            'company_id': self.env.company.id,
+            'akahu_account_id': account.akahu_account_id,
+            'akahu_transaction_id': tx['_id'],
+            'statement_line_id': line.id,
+        })
+        fields_to_check = ['id', 'move_id', 'amount', 'date', 'unique_import_id',
+                           'akahu_transaction_id', 'akahu_source_account_id']
+        original_line = line.read(fields_to_check)
+        self._run_read_only_preflight()
+        post_migration = self._migration('post-migrate.py')
+        post_migration.migrate(self.env.cr, '18.0.1.8.3')
+        post_migration.migrate(self.env.cr, '18.0.1.8.3')
+        identity.invalidate_recordset(['source_account_id', 'statement_line_id'])
+        line.invalidate_recordset(fields_to_check)
+        self.assertEqual(identity.source_account_id, account)
+        self.assertEqual(identity.statement_line_id, line)
+        self.assertEqual(line.read(fields_to_check), original_line)
+
+    def test_migration_still_blocks_multiple_possible_source_accounts(self):
+        first = self._account('migration_ambiguous_a')
+        second = self._account('migration_ambiguous_b')
+        second.write({'akahu_account_id': first.akahu_account_id})
+        tx = self._tx('trans_migration_ambiguous')
+        vals = self.Engine._map_transaction_to_statement_line(tx, first)
+        vals.update({'akahu_source_account_id': False, 'unique_import_id': 'akahu-trans_migration_ambiguous'})
+        line = self.Line.create(vals)
+        with self.assertRaisesRegex(RuntimeError, 'multiple Odoo source accounts'):
+            self._run_read_only_preflight()
+        self.assertTrue(line.exists())
+        self.assertFalse(line.akahu_source_account_id)
+
+    def test_migration_still_blocks_contradictory_line_and_registry_owners(self):
+        first = self._account('migration_evidence_a')
+        second = self._account('migration_evidence_b')
+        tx = self._tx('trans_migration_evidence')
+        vals = self.Engine._map_transaction_to_statement_line(tx, first)
+        vals.update({
+            'akahu_source_account_id': False,
+            'akahu_account_id': second.akahu_account_id,
+            'unique_import_id': 'akahu-trans_migration_evidence',
+        })
+        line = self.Line.create(vals)
+        identity = self.Identity.create({
+            'journal_id': first.journal_id.id,
+            'company_id': self.env.company.id,
+            'akahu_account_id': first.akahu_account_id,
+            'akahu_transaction_id': tx['_id'],
+            'statement_line_id': line.id,
+        })
+        with self.assertRaisesRegex(RuntimeError, 'multiple possible source accounts'):
+            self._run_read_only_preflight()
+        self.assertFalse(line.akahu_source_account_id)
+        self.assertFalse(identity.source_account_id)
+        self.assertEqual(identity.statement_line_id, line)
+
+    def test_migration_blocks_explicit_and_unresolved_legacy_key_conflict(self):
+        account = self._account('migration_key_conflict')
+        tx = self._tx('trans_migration_key_conflict')
+        vals = self.Engine._map_transaction_to_statement_line(tx, account)
+        vals.update({'akahu_source_account_id': False, 'akahu_account_id': False,
+                     'unique_import_id': 'akahu-src-%s-%s' % (account.id, tx['_id'])})
+        explicit = self.Line.create(vals)
+        vals.update({'akahu_transaction_id': False, 'unique_import_id': 'akahu-%s' % tx['_id']})
+        legacy = self.Line.create(vals)
+        with self.assertRaisesRegex(RuntimeError, 'identify different statement lines'):
+            self._run_read_only_preflight()
+        self.assertTrue(explicit.exists())
+        self.assertTrue(legacy.exists())
+
     def test_first_import_stores_actual_id_and_identity_metadata(self):
         account = self._account()
         tx = self._tx()
@@ -199,6 +341,222 @@ class TestAkahuTransactionImportIdentity(TransactionCase):
         before = line.read(['amount', 'date', 'payment_ref', 'move_id', 'akahu_source_account_id', 'akahu_account_id'])
         self.assertEqual(self._sync(account, [tx])['imported'], 0)
         self.assertEqual(line.read(['amount', 'date', 'payment_ref', 'move_id', 'akahu_source_account_id', 'akahu_account_id']), before)
+
+    def test_unresolved_legacy_explicit_id_blocks_replay_and_preserves_line(self):
+        account = self._account('unresolved_id')
+        tx = self._tx('trans_unresolved_id')
+        vals = self.Engine._map_transaction_to_statement_line(tx, account)
+        vals.update({
+            'akahu_source_account_id': False,
+            'akahu_account_id': False,
+            'akahu_connection_id': False,
+            'unique_import_id': 'akahu-trans_unresolved_id',
+        })
+        line = self.Line.create(vals)
+        original = line.read([
+            'id', 'move_id', 'amount', 'date', 'payment_ref', 'statement_id',
+            'is_reconciled', 'unique_import_id', 'akahu_transaction_id',
+            'akahu_account_id', 'akahu_connection_id', 'akahu_source_account_id',
+        ])
+        state = self.Engine._get_or_create_sync_state(account)
+        checkpoint = state.committed_cursor
+        with self.assertRaisesRegex(UserError, 'unresolved source account'):
+            self._sync(account, [tx])
+        self.assertEqual(state.committed_cursor, checkpoint)
+        self.assertEqual(line.read(list(original[0])), original)
+        self.assertEqual(self.Line.search_count([('akahu_transaction_id', '=', tx['_id'])]), 1)
+
+    def test_unresolved_legacy_import_key_blocks_other_account(self):
+        first = self._account('unknown_one')
+        second = self._account('unknown_two')
+        tx = self._tx('trans_unresolved_import_key')
+        vals = self.Engine._map_transaction_to_statement_line(tx, first)
+        vals.update({
+            'akahu_transaction_id': False,
+            'akahu_source_account_id': False,
+            'akahu_account_id': False,
+            'akahu_connection_id': False,
+            'unique_import_id': 'akahu-trans_unresolved_import_key',
+        })
+        line = self.Line.create(vals)
+        before = line.read(['id', 'move_id', 'amount', 'unique_import_id', 'akahu_transaction_id'])
+        state = self.Engine._get_or_create_sync_state(second)
+        with self.assertRaisesRegex(UserError, 'unresolved source account'):
+            self._sync(second, [tx])
+        self.assertFalse(state.committed_cursor)
+        self.assertEqual(line.read(list(before[0])), before)
+        self.assertEqual(self.Line.search_count([('unique_import_id', '=', 'akahu-trans_unresolved_import_key')]), 1)
+
+    def test_unresolved_registry_identity_never_suppresses_replay(self):
+        account = self._account('unknown_registry')
+        tx = self._tx('trans_unknown_registry')
+        vals = self.Engine._map_transaction_to_statement_line(tx, account)
+        vals.update({
+            'akahu_source_account_id': False,
+            'akahu_account_id': False,
+            'akahu_connection_id': False,
+            'unique_import_id': 'akahu-trans_unknown_registry',
+        })
+        line = self.Line.create(vals)
+        identity = self.Identity.create({
+            'journal_id': account.journal_id.id,
+            'company_id': self.env.company.id,
+            'akahu_transaction_id': tx['_id'],
+            'statement_line_id': line.id,
+        })
+        state = self.Engine._get_or_create_sync_state(account)
+        with self.assertRaisesRegex(UserError, 'unresolved historical source account'):
+            self._sync(account, [tx])
+        self.assertFalse(state.committed_cursor)
+        self.assertFalse(identity.source_account_id)
+        self.assertEqual(identity.statement_line_id, line)
+        self.assertFalse(line.akahu_source_account_id)
+
+    def test_unresolved_orphan_registry_identity_stops_instead_of_claiming_source(self):
+        account = self._account('unknown_orphan')
+        tx = self._tx('trans_unknown_orphan')
+        identity = self.Identity.create({
+            'journal_id': account.journal_id.id,
+            'company_id': self.env.company.id,
+            'akahu_transaction_id': tx['_id'],
+        })
+        with self.assertRaisesRegex(UserError, 'unresolved historical source account'):
+            self._sync(account, [tx])
+        self.assertFalse(identity.source_account_id)
+        self.assertFalse(identity.statement_line_id)
+        self.assertFalse(self.Line.search([('akahu_transaction_id', '=', tx['_id'])]))
+
+    def test_known_remote_account_id_allows_safe_legacy_replay(self):
+        account = self._account('known_legacy')
+        tx = self._tx('trans_known_legacy')
+        vals = self.Engine._map_transaction_to_statement_line(tx, account)
+        vals.update({'akahu_source_account_id': False, 'unique_import_id': 'akahu-trans_known_legacy'})
+        line = self.Line.create(vals)
+        before = line.read(['id', 'move_id', 'amount', 'akahu_transaction_id',
+                            'akahu_account_id', 'akahu_source_account_id', 'unique_import_id'])
+        self.assertEqual(self._sync(account, [tx])['imported'], 0)
+        self.assertEqual(line.read(list(before[0])), before)
+        self.assertEqual(self.Identity.search([
+            ('akahu_transaction_id', '=', tx['_id']),
+        ]).statement_line_id, line)
+
+    def test_ambiguous_remote_account_alias_does_not_claim_legacy_record(self):
+        first = self._account('alias_a')
+        second = self._account('alias_b')
+        second.write({'akahu_account_id': first.akahu_account_id})
+        tx = self._tx('trans_ambiguous_alias')
+        vals = self.Engine._map_transaction_to_statement_line(tx, first)
+        vals.update({'akahu_source_account_id': False, 'unique_import_id': 'akahu-trans_ambiguous_alias'})
+        line = self.Line.create(vals)
+        with self.assertRaisesRegex(UserError, 'unresolved source account'):
+            self._sync(first, [tx])
+        self.assertFalse(line.akahu_source_account_id)
+        self.assertFalse(self.Identity.search([('akahu_transaction_id', '=', tx['_id'])]))
+
+    def test_different_id_with_identical_details_does_not_match_unresolved_legacy_line(self):
+        first = self._account('unknown_details_one')
+        second = self._account('unknown_details_two')
+        old_tx = self._tx('trans_unknown_old')
+        vals = self.Engine._map_transaction_to_statement_line(old_tx, first)
+        vals.update({
+            'akahu_source_account_id': False,
+            'akahu_account_id': False,
+            'akahu_connection_id': False,
+            'unique_import_id': 'akahu-trans_unknown_old',
+        })
+        line = self.Line.create(vals)
+        incoming = dict(old_tx, _id='trans_distinct_new')
+        result = self._sync(second, [incoming])
+        self.assertEqual(result['imported'], 1)
+        self.assertTrue(line.exists())
+        self.assertFalse(line.akahu_source_account_id)
+        self.assertEqual(self.Line.search_count([
+            ('akahu_transaction_id', 'in', [old_tx['_id'], incoming['_id']]),
+        ]), 2)
+
+    def test_conflicting_registry_and_statement_source_stops_replay(self):
+        first = self._account('conflicting_owner_a')
+        second = self._account('conflicting_owner_b')
+        tx = self._tx('trans_conflicting_owner')
+        vals = self.Engine._map_transaction_to_statement_line(tx, first)
+        vals.update({'akahu_source_account_id': second.id, 'akahu_account_id': second.akahu_account_id})
+        line = self.Line.create(vals)
+        identity = self.Identity.create({
+            'journal_id': first.journal_id.id,
+            'company_id': self.env.company.id,
+            'source_account_id': first.id,
+            'akahu_transaction_id': tx['_id'],
+            'statement_line_id': line.id,
+        })
+        with self.assertRaisesRegex(UserError, 'conflicting source-account evidence'):
+            self._sync(first, [tx])
+        self.assertEqual(identity.source_account_id, first)
+        self.assertEqual(line.akahu_source_account_id, second)
+
+    def test_conflicting_remote_line_account_does_not_inherit_registry_owner(self):
+        first = self._account('conflicting_remote_a')
+        second = self._account('conflicting_remote_b')
+        tx = self._tx('trans_conflicting_remote')
+        vals = self.Engine._map_transaction_to_statement_line(tx, first)
+        vals.update({'akahu_source_account_id': False, 'akahu_account_id': second.akahu_account_id})
+        line = self.Line.create(vals)
+        identity = self.Identity.create({
+            'journal_id': first.journal_id.id,
+            'company_id': self.env.company.id,
+            'source_account_id': first.id,
+            'akahu_account_id': first.akahu_account_id,
+            'akahu_transaction_id': tx['_id'],
+            'statement_line_id': line.id,
+        })
+        with self.assertRaisesRegex(UserError, 'conflicting remote account evidence'):
+            self._sync(first, [tx])
+        self.assertEqual(identity.statement_line_id, line)
+        self.assertFalse(line.akahu_source_account_id)
+
+    def test_scoped_registry_preserves_linked_legacy_reconnect_alias(self):
+        account = self._account('linked_legacy_alias')
+        tx = self._tx('trans_linked_legacy_alias')
+        vals = self.Engine._map_transaction_to_statement_line(tx, account)
+        vals.update({
+            'akahu_source_account_id': False,
+            'akahu_account_id': 'acc_previous_legacy_alias',
+            'unique_import_id': 'akahu-trans_linked_legacy_alias',
+        })
+        line = self.Line.create(vals)
+        self.Identity.create({
+            'journal_id': account.journal_id.id,
+            'company_id': self.env.company.id,
+            'source_account_id': account.id,
+            'akahu_account_id': account.akahu_account_id,
+            'akahu_transaction_id': tx['_id'],
+            'statement_line_id': line.id,
+        })
+        before = line.read(['id', 'move_id', 'amount', 'akahu_source_account_id', 'akahu_account_id'])
+        self.assertEqual(self._sync(account, [tx])['imported'], 0)
+        self.assertEqual(line.read(list(before[0])), before)
+
+    def test_remote_alias_shared_by_other_registry_link_requires_review(self):
+        first = self._account('linked_alias_a')
+        second = self._account('linked_alias_b')
+        old_alias = 'acc_shared_old_alias'
+        for account, tx_id in ((first, 'trans_linked_alias_a'), (second, 'trans_linked_alias_b')):
+            vals = self.Engine._map_transaction_to_statement_line(self._tx(tx_id), account)
+            vals.update({
+                'akahu_source_account_id': False,
+                'akahu_account_id': old_alias,
+                'unique_import_id': 'akahu-%s' % tx_id,
+            })
+            line = self.Line.create(vals)
+            self.Identity.create({
+                'journal_id': account.journal_id.id,
+                'company_id': self.env.company.id,
+                'source_account_id': account.id,
+                'akahu_account_id': account.akahu_account_id,
+                'akahu_transaction_id': tx_id,
+                'statement_line_id': line.id,
+            })
+        with self.assertRaisesRegex(UserError, 'conflicting remote account evidence'):
+            self._sync(first, [self._tx('trans_linked_alias_a')])
 
     def test_explicit_lineage_finds_legacy_id_without_registry(self):
         account = self._account()
@@ -392,7 +750,7 @@ class TestAkahuTransactionImportIdentity(TransactionCase):
                 self.queries.append(query)
 
             def fetchone(self):
-                if 'legacy.unique_import_id IN' in self.queries[-1]:
+                if 'legacy.unique_import_id =' in self.queries[-1]:
                     return (11, 22, 'trans_conflict', 3, 4, 7)
                 return None
 

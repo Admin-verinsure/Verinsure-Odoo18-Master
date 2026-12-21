@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Read-only preflight for source-scoped Akahu transaction identities.
 
-This runs before ORM creates the new source-account columns. It only SELECTs
-until every old Akahu line/identity is provably assigned to one source account.
-If not, it aborts without changing schema or accounting records.
+This runs before ORM creates the new source-account columns. Historical rows
+with no provable owner remain unresolved; conflicting evidence still blocks the
+upgrade before schema changes. Accounting records are never modified here.
 """
 from psycopg2 import sql
 
@@ -62,10 +62,11 @@ def migrate(cr, version):
          LIMIT 1
         """)
 
-    # Do not install source uniqueness while any existing Akahu record has zero
-    # or multiple defensible source-account mappings.
+    # Zero candidates means unknown, not invalid. Leave source NULL and let
+    # runtime matching require manual review if the ID is fetched again.
+    # Multiple candidates are contradictory evidence and remain a blocker.
     _abort_if_row(cr,
-        'An Akahu statement line cannot be assigned to exactly one source account; upgrade blocked.',
+        'An Akahu statement line maps to multiple possible source accounts; upgrade blocked.',
         _SOURCE_ALIAS_CTE + """
         SELECT l.id, l.journal_id, l.akahu_account_id, l.akahu_transaction_id,
                l.unique_import_id, COUNT(DISTINCT ls.source_account_id) AS source_count
@@ -73,11 +74,11 @@ def migrate(cr, version):
           LEFT JOIN line_scope ls ON ls.line_id = l.id
          WHERE (COALESCE(l.akahu_transaction_id, '') != '' OR l.unique_import_id LIKE 'akahu-%')
          GROUP BY l.id, l.journal_id, l.akahu_account_id, l.akahu_transaction_id, l.unique_import_id
-        HAVING COUNT(DISTINCT ls.source_account_id) != 1
+        HAVING COUNT(DISTINCT ls.source_account_id) > 1
          LIMIT 1
         """)
     _abort_if_row(cr,
-        'An Akahu identity-registry row cannot be assigned to exactly one source account; upgrade blocked.',
+        'An Akahu identity-registry row maps to multiple possible source accounts; upgrade blocked.',
         _SOURCE_ALIAS_CTE + """
         SELECT i.id, i.journal_id, i.akahu_account_id, i.akahu_transaction_id,
                COUNT(DISTINCT source.source_account_id) AS source_count
@@ -85,7 +86,7 @@ def migrate(cr, version):
           LEFT JOIN identity_scope source ON source.identity_id = i.id
          WHERE i.akahu_transaction_id IS NOT NULL AND i.akahu_transaction_id != ''
          GROUP BY i.id, i.journal_id, i.akahu_account_id, i.akahu_transaction_id
-        HAVING COUNT(DISTINCT source.source_account_id) != 1
+        HAVING COUNT(DISTINCT source.source_account_id) > 1
          LIMIT 1
         """)
 
@@ -119,20 +120,17 @@ def migrate(cr, version):
     # lines, including across destination journals after card routing.
     _abort_if_row(cr,
         'An explicit Akahu ID and legacy import ID identify different statement lines; upgrade blocked.',
-        _SOURCE_ALIAS_CTE + """
+           """
         SELECT explicit.id, legacy.id, explicit.akahu_transaction_id,
-               explicit.journal_id, legacy.journal_id, src.source_account_id
+            explicit.journal_id, legacy.journal_id, legacy.unique_import_id
           FROM account_bank_statement_line explicit
-          JOIN line_scope src ON src.line_id = explicit.id
           JOIN account_bank_statement_line legacy
             ON legacy.id != explicit.id
-           AND legacy.unique_import_id IN (
-                'akahu-' || explicit.akahu_transaction_id,
-                'akahu-src-' || src.source_account_id || '-' || explicit.akahu_transaction_id
+           AND (
+             legacy.unique_import_id = 'akahu-' || explicit.akahu_transaction_id
+             OR substring(legacy.unique_import_id FROM '^akahu-src-[0-9]+-(.+)$')
+                = explicit.akahu_transaction_id
            )
-          JOIN line_scope legacy_scope
-            ON legacy_scope.line_id = legacy.id
-           AND legacy_scope.source_account_id = src.source_account_id
          WHERE COALESCE(explicit.akahu_transaction_id, '') != ''
          LIMIT 1
         """)
