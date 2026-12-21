@@ -68,14 +68,14 @@ class TestPatch2SyncLockAndCheckpoint(TransactionCase):
 
     def test_lock_acquisition_and_release(self):
         account = self._make_account('lock')
-        acquired = self.Engine._try_acquire_journal_lock(account.journal_id.id)
+        acquired = self.Engine._try_acquire_source_account_lock(account.id)
         self.assertTrue(acquired)
-        self.Engine._release_journal_lock(account.journal_id.id)
+        self.Engine._release_source_account_lock(account.id)
 
     def test_second_concurrent_sync_rejected_or_skipped(self):
         account = self._make_account('concurrent')
 
-        with mock.patch.object(type(self.Engine), '_try_acquire_journal_lock', return_value=False):
+        with mock.patch.object(type(self.Engine), '_try_acquire_source_account_lock', return_value=False):
             result = self.Engine.sync_account(account, trigger_source='cron')
             self.assertTrue(result.get('skipped_lock'))
 
@@ -84,7 +84,7 @@ class TestPatch2SyncLockAndCheckpoint(TransactionCase):
         ], order='id desc', limit=1)
         self.assertEqual(latest_run.status, 'partial')
 
-        with mock.patch.object(type(self.Engine), '_try_acquire_journal_lock', return_value=False):
+        with mock.patch.object(type(self.Engine), '_try_acquire_source_account_lock', return_value=False):
             with self.assertRaises(UserError):
                 self.Engine.sync_account(account, trigger_source='manual_account')
 

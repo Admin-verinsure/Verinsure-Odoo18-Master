@@ -3,7 +3,8 @@ import hashlib
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-from odoo import fields, models
+from odoo import fields, models, _
+from odoo.exceptions import UserError
 
 _FINGERPRINT_AMOUNT_QUANT = Decimal('0.000001')
 
@@ -30,15 +31,11 @@ class AkahuIdentityResolver(models.AbstractModel):
         journal,
         tx,
         sync_state=False,
+        source_account=False,
         incoming_akahu_account_id=False,
         incoming_akahu_connection_id=False,
     ):
-        """
-        Resolve an incoming Akahu transaction identity in strict order:
-        exact_id -> lineage -> fingerprint candidate evaluation -> new.
-
-        This method is intentionally read-only and must not mutate accounting data.
-        """
+        """Resolve exact source-scoped ID, explicit Akahu lineage, then review candidates."""
         journal = journal.sudo()
         if not journal or not journal.id:
             return self._result(
@@ -58,30 +55,44 @@ class AkahuIdentityResolver(models.AbstractModel):
         )
 
         if tx_id:
-            exact_identity = self._find_identity_by_tx_id(journal.id, tx_id)
-            if exact_identity:
+            exact_identity = self._find_identity_by_tx_id(journal.id, tx_id, source_account=source_account)
+            if exact_identity and exact_identity.statement_line_id:
                 return self._result(
                     resolution_type='exact_id',
                     confidence='high',
-                    existing_statement_line_id=exact_identity.statement_line_id.id or False,
+                    existing_statement_line_id=exact_identity.statement_line_id.id,
                     existing_identity_id=exact_identity.id,
                     incoming_transaction_id=tx_id,
-                    matched_fields=['akahu_transaction_id'],
-                    reason='journal_and_akahu_transaction_id_match',
+                    matched_fields=['akahu_transaction_id', 'source_account_id'],
+                    reason='source_account_and_akahu_transaction_id_match',
+                    candidate_count=1,
+                )
+            exact_line = self._find_statement_line_by_tx_id(journal.id, tx_id, source_account=source_account)
+            if exact_line:
+                return self._result(
+                    resolution_type='exact_id',
+                    confidence='high',
+                    existing_statement_line_id=exact_line.id,
+                    incoming_transaction_id=tx_id,
+                    matched_fields=['akahu_transaction_id', 'source_account_id'],
+                    reason='existing_source_scoped_statement_line_id_match',
                     candidate_count=1,
                 )
 
         migrated_from = incoming_sig['migrated_from']
         if migrated_from:
-            lineage_identity = self._find_identity_by_tx_id(journal.id, migrated_from)
-            if lineage_identity:
+            lineage_identity = self._find_identity_by_tx_id(journal.id, migrated_from, source_account=source_account)
+            lineage_line = lineage_identity.statement_line_id or self._find_statement_line_by_tx_id(
+                journal.id, migrated_from, source_account=source_account,
+            )
+            if lineage_line:
                 return self._result(
                     resolution_type='lineage',
                     confidence='high',
-                    existing_statement_line_id=lineage_identity.statement_line_id.id or False,
-                    existing_identity_id=lineage_identity.id,
+                    existing_statement_line_id=lineage_line.id,
+                    existing_identity_id=lineage_identity.id or False,
                     incoming_transaction_id=tx_id,
-                    matched_fields=['_migrated', 'journal_id'],
+                    matched_fields=['_migrated', 'source_account_id'],
                     reason='explicit_akahu_lineage_match',
                     candidate_count=1,
                     old_akahu_account_id=lineage_identity.last_seen_akahu_account_id or lineage_identity.akahu_account_id,
@@ -90,213 +101,248 @@ class AkahuIdentityResolver(models.AbstractModel):
                     new_akahu_connection_id=incoming_sig['akahu_connection_id'],
                 )
 
-        return self._resolve_by_fingerprint_candidates(journal, incoming_sig, tx_id, sync_state=sync_state)
+        return self._resolve_by_fingerprint_candidates(
+            journal,
+            incoming_sig,
+            tx_id,
+            sync_state=sync_state,
+            source_account=source_account,
+        )
 
-    def _resolve_by_fingerprint_candidates(self, journal, incoming_sig, tx_id, sync_state=False):
+    def _resolve_by_fingerprint_candidates(self, journal, incoming_sig, tx_id, sync_state=False, source_account=False):
         if not incoming_sig['tx_date'] or incoming_sig['amount_norm'] == '':
-            return self._result(
-                resolution_type='new',
-                confidence='none',
-                incoming_transaction_id=tx_id,
-                reason='insufficient_core_fields_for_candidate_search',
-            )
-
+            return self._result('new', 'none', incoming_transaction_id=tx_id,
+                                reason='insufficient_core_fields_for_candidate_search')
         window_days = self._get_identity_window_days(journal, sync_state=sync_state)
         date_min = incoming_sig['tx_date'] - timedelta(days=window_days)
         date_max = incoming_sig['tx_date'] + timedelta(days=window_days)
-
-        candidates, candidate_overflow, total_candidate_count = self._search_fingerprint_candidates(
-            journal_id=journal.id,
-            legacy_fingerprint=incoming_sig['legacy_fingerprint'],
-            date_min=date_min,
-            date_max=date_max,
-            amount_norm=incoming_sig['amount_norm'],
+        candidates, overflow, total = self._search_fingerprint_candidates(
+            journal.id, incoming_sig['legacy_fingerprint'], date_min, date_max,
+            incoming_sig['amount_norm'], source_account=source_account,
         )
-
-        if candidate_overflow:
-            return self._result(
-                resolution_type='possible_duplicate',
-                confidence='low',
-                incoming_transaction_id=tx_id,
-                reason='candidate_overflow_requires_manual_review',
-                candidate_count=total_candidate_count,
-            )
+        if overflow:
+            return self._result('possible_duplicate', 'low', incoming_transaction_id=tx_id,
+                                reason='candidate_overflow_requires_manual_review', candidate_count=total)
 
         filtered = []
         for identity in candidates:
             line = identity.statement_line_id
-            if not line:
-                continue
-            comparison = self._compare_candidate(incoming_sig, line)
-            filtered.append((identity, line, comparison))
+            if line:
+                filtered.append((identity, line, self._compare_candidate(incoming_sig, line)))
+        if not filtered:
+            lines, overflow, total = self._search_legacy_statement_line_candidates(
+                journal.id, date_min, date_max, incoming_sig['amount_norm'],
+                source_account=source_account,
+            )
+            if overflow:
+                return self._result('possible_duplicate', 'low', incoming_transaction_id=tx_id,
+                                    reason='legacy_candidate_overflow_requires_manual_review', candidate_count=total)
+            filtered = [(False, line, self._compare_candidate(incoming_sig, line)) for line in lines]
 
         if not filtered:
-            legacy_candidates, legacy_overflow, legacy_total = self._search_legacy_statement_line_candidates(
-                journal_id=journal.id,
-                date_min=date_min,
-                date_max=date_max,
-                amount_norm=incoming_sig['amount_norm'],
-            )
-
-            if legacy_overflow:
-                return self._result(
-                    resolution_type='possible_duplicate',
-                    confidence='low',
-                    incoming_transaction_id=tx_id,
-                    reason='legacy_candidate_overflow_requires_manual_review',
-                    candidate_count=legacy_total,
-                )
-
-            legacy_filtered = []
-            for line in legacy_candidates:
-                comparison = self._compare_candidate(incoming_sig, line)
-                legacy_filtered.append((line, comparison))
-
-            if legacy_filtered:
-                if len(legacy_filtered) > 1:
-                    all_conflicts = sorted({field for _, cmp_data in legacy_filtered for field in cmp_data['conflicting_fields']})
-                    return self._result(
-                        resolution_type='identity_conflict' if all_conflicts else 'possible_duplicate',
-                        confidence='low',
-                        incoming_transaction_id=tx_id,
-                        conflicting_fields=all_conflicts,
-                        reason='multiple_plausible_legacy_statement_line_candidates',
-                        candidate_count=len(legacy_filtered),
-                    )
-
-                line, cmp_data = legacy_filtered[0]
-                if cmp_data['conflicting_fields']:
-                    return self._result(
-                        resolution_type='identity_conflict',
-                        confidence='low',
-                        existing_statement_line_id=line.id,
-                        incoming_transaction_id=tx_id,
-                        matched_fields=cmp_data['matched_fields'],
-                        conflicting_fields=cmp_data['conflicting_fields'],
-                        reason='legacy_statement_line_has_strong_field_conflicts',
-                        candidate_count=1,
-                    )
-
-                if cmp_data['sufficient_identifying_metadata']:
-                    return self._result(
-                        resolution_type='fingerprint_high',
-                        confidence='high',
-                        existing_statement_line_id=line.id,
-                        incoming_transaction_id=tx_id,
-                        matched_fields=cmp_data['matched_fields'],
-                        reason='legacy_statement_line_high_confidence_match',
-                        candidate_count=1,
-                    )
-
-                return self._result(
-                    resolution_type='possible_duplicate',
-                    confidence='medium',
-                    existing_statement_line_id=line.id,
-                    incoming_transaction_id=tx_id,
-                    matched_fields=cmp_data['matched_fields'],
-                    conflicting_fields=cmp_data['conflicting_fields'],
-                    reason='legacy_statement_line_not_strong_enough',
-                    candidate_count=1,
-                )
-
             reason = 'no_candidate_after_window_amount_fingerprint_filter'
             if incoming_sig['migrated_account'] and not incoming_sig['migrated_from']:
                 reason = 'migrated_account_without_explicit_lineage'
-            return self._result(
-                resolution_type='new',
-                confidence='none',
-                incoming_transaction_id=tx_id,
-                reason=reason,
-                candidate_count=0,
-            )
+            return self._result('new', 'none', incoming_transaction_id=tx_id, reason=reason)
 
+        conflicts = sorted({f for _, _, cmp_data in filtered for f in cmp_data['conflicting_fields']})
         if len(filtered) > 1:
-            all_conflicts = sorted({field for _, _, cmp_data in filtered for field in cmp_data['conflicting_fields']})
             return self._result(
-                resolution_type='identity_conflict' if all_conflicts else 'possible_duplicate',
-                confidence='low',
-                incoming_transaction_id=tx_id,
-                conflicting_fields=all_conflicts,
-                reason='multiple_plausible_candidates',
-                candidate_count=len(filtered),
+                'identity_conflict' if conflicts else 'possible_duplicate', 'low',
+                incoming_transaction_id=tx_id, conflicting_fields=conflicts,
+                reason='multiple_plausible_candidates', candidate_count=len(filtered),
             )
 
         identity, line, cmp_data = filtered[0]
         if cmp_data['conflicting_fields']:
             return self._result(
-                resolution_type='identity_conflict',
-                confidence='low',
-                existing_statement_line_id=line.id,
-                existing_identity_id=identity.id,
-                incoming_transaction_id=tx_id,
-                matched_fields=cmp_data['matched_fields'],
+                'identity_conflict', 'low', existing_statement_line_id=line.id,
+                existing_identity_id=identity.id if identity else False,
+                incoming_transaction_id=tx_id, matched_fields=cmp_data['matched_fields'],
                 conflicting_fields=cmp_data['conflicting_fields'],
-                reason='single_candidate_has_strong_field_conflicts',
-                candidate_count=1,
+                reason='single_candidate_has_strong_field_conflicts', candidate_count=1,
             )
-
-        if cmp_data['sufficient_identifying_metadata'] and self._has_independent_identity_evidence(identity, incoming_sig, cmp_data):
-            return self._result(
-                resolution_type='fingerprint_high',
-                confidence='high',
-                existing_statement_line_id=line.id,
-                existing_identity_id=identity.id,
-                incoming_transaction_id=tx_id,
-                matched_fields=cmp_data['matched_fields'],
-                reason='single_candidate_with_strong_consistent_metadata',
-                candidate_count=1,
-            )
-
         return self._result(
-            resolution_type='possible_duplicate',
-            confidence='medium',
-            existing_statement_line_id=line.id,
-            existing_identity_id=identity.id,
-            incoming_transaction_id=tx_id,
-            matched_fields=cmp_data['matched_fields'],
-            conflicting_fields=cmp_data['conflicting_fields'],
-            reason='single_candidate_but_metadata_not_strong_enough',
-            candidate_count=1,
+            'possible_duplicate', 'medium', existing_statement_line_id=line.id,
+            existing_identity_id=identity.id if identity else False,
+            incoming_transaction_id=tx_id, matched_fields=cmp_data['matched_fields'],
+            reason='distinct_id_fingerprint_requires_manual_review_not_identity', candidate_count=1,
         )
 
-    def _has_independent_identity_evidence(self, identity, incoming_sig, cmp_data):
-        signals = 0
-        matched_fields = cmp_data.get('matched_fields') or []
-        if 'transaction_type' in matched_fields:
-            signals += 1
-
-        incoming_account = incoming_sig.get('akahu_account_id')
-        existing_account = identity.last_seen_akahu_account_id or identity.akahu_account_id
-        if incoming_account and existing_account and incoming_account == existing_account:
-            signals += 1
-
-        incoming_connection = incoming_sig.get('akahu_connection_id')
-        existing_connection = identity.last_seen_akahu_connection_id or identity.akahu_connection_id
-        if incoming_connection and existing_connection and incoming_connection == existing_connection:
-            signals += 1
-
-        # Phase 3B policy: transaction_type alone or account/connection continuity
-        # alone is not enough to auto-suppress. Require at least two independent
-        # continuity signals.
-        return signals >= 2
-
-    def _find_identity_by_tx_id(self, journal_id, akahu_transaction_id):
+    def _find_identity_by_tx_id(self, journal_id, akahu_transaction_id, source_account=False):
         if not akahu_transaction_id:
             return self.env['akahu.transaction.identity']
-        return self.env['akahu.transaction.identity'].sudo().search([
-            ('journal_id', '=', journal_id),
+        identity = self.env['akahu.transaction.identity'].sudo().search([
             ('akahu_transaction_id', '=', akahu_transaction_id),
         ], limit=1)
+        if source_account and identity:
+            owner = identity.source_account_id or identity.statement_line_id.akahu_source_account_id
+            aliases = self._source_account_aliases(source_account)
+            if owner and owner != source_account:
+                raise UserError(_(
+                    'Akahu transaction ID %s is already registered to a different source account.'
+                ) % akahu_transaction_id)
+            if not owner and not (
+                (identity.akahu_account_id and identity.akahu_account_id in aliases)
+                or (identity.statement_line_id and identity.statement_line_id.akahu_account_id in aliases)
+            ):
+                raise UserError(_(
+                    'Akahu transaction ID %s has an unresolved historical source account; sync stopped for review.'
+                ) % akahu_transaction_id)
+        return identity
 
-    def _search_fingerprint_candidates(self, journal_id, legacy_fingerprint, date_min, date_max, amount_norm):
+    def _source_account_aliases(self, source_account):
+        aliases = {source_account.akahu_account_id} if source_account.akahu_account_id else set()
+        state = self.env['akahu.sync.state'].sudo().search([
+            ('journal_id', '=', source_account.journal_id.id),
+        ], limit=1)
+        aliases.update(v for v in (state.current_akahu_account_id, state.previous_akahu_account_id) if v)
+        identities = self.env['akahu.transaction.identity'].sudo().search([
+            ('source_account_id', '=', source_account.id),
+        ])
+        for identity in identities:
+            aliases.update(v for v in (
+                identity.akahu_account_id,
+                identity.first_seen_akahu_account_id,
+                identity.last_seen_akahu_account_id,
+            ) if v)
+        scoped_lines = self.env['account.bank.statement.line'].sudo().search([
+            ('akahu_source_account_id', '=', source_account.id),
+            ('akahu_account_id', '!=', False),
+        ])
+        aliases.update(scoped_lines.mapped('akahu_account_id'))
+        if not aliases:
+            return aliases
+
+        # A remote account ID is usable as a legacy alias only if it resolves
+        # to this one stable Odoo source row. Never let a shared/ambiguous remote
+        # identifier cross-suppress transactions from another source account.
+        Account = self.env['akahu.account'].sudo()
+        other_accounts = Account.search([
+            ('id', '!=', source_account.id),
+            ('akahu_account_id', 'in', sorted(aliases)),
+        ])
+        other_ids = set(other_accounts.mapped('akahu_account_id'))
+        other_states = self.env['akahu.sync.state'].sudo().search([
+            ('journal_id', '!=', source_account.journal_id.id),
+            '|',
+            ('current_akahu_account_id', 'in', sorted(aliases)),
+            ('previous_akahu_account_id', 'in', sorted(aliases)),
+        ])
+        for other_state in other_states:
+            other_ids.update(v for v in (
+                other_state.current_akahu_account_id,
+                other_state.previous_akahu_account_id,
+            ) if v)
+        other_identities = self.env['akahu.transaction.identity'].sudo().search([
+            ('source_account_id', '!=', False),
+            ('source_account_id', '!=', source_account.id),
+            '|', '|',
+            ('akahu_account_id', 'in', sorted(aliases)),
+            ('first_seen_akahu_account_id', 'in', sorted(aliases)),
+            ('last_seen_akahu_account_id', 'in', sorted(aliases)),
+        ])
+        for identity in other_identities:
+            other_ids.update(v for v in (
+                identity.akahu_account_id,
+                identity.first_seen_akahu_account_id,
+                identity.last_seen_akahu_account_id,
+            ) if v)
+        return aliases - other_ids
+
+    def _find_statement_line_by_tx_id(self, journal_id, tx_id, source_account=False):
+        """Find one exact or legacy line; raise instead of choosing conflicting rows."""
+        Line = self.env['account.bank.statement.line'].sudo()
+        if not isinstance(tx_id, str) or not tx_id.strip():
+            return Line
+        aliases = self._source_account_aliases(source_account) if source_account else set()
+        explicit_domain = [('akahu_transaction_id', '=', tx_id)]
+        legacy_keys = ['akahu-%s' % tx_id]
+        if source_account:
+            legacy_keys.insert(0, 'akahu-src-%s-%s' % (source_account.id, tx_id))
+        else:
+            explicit_domain.append(('journal_id', '=', journal_id))
+        # With a source account, search globally first. Filtering by destination
+        # journal or remote-account alias here could hide a global-ID collision
+        # and make the importer attempt a second accounting entry.
+        explicit = Line.search(explicit_domain)
+        if source_account:
+            if len(explicit) > 1:
+                raise UserError(_(
+                    'Akahu transaction ID %s is present on multiple statement lines (%s). '
+                    'Sync stopped for review.'
+                ) % (tx_id, ', '.join(map(str, explicit.ids))))
+            linked_source_line_ids = set(self.env['akahu.transaction.identity'].sudo().search([
+                ('source_account_id', '=', source_account.id),
+                ('statement_line_id', 'in', explicit.ids),
+            ]).mapped('statement_line_id').ids) if explicit else set()
+            unscoped_or_wrong_source = explicit.filtered(lambda line: not (
+                line.akahu_source_account_id == source_account
+                or (not line.akahu_source_account_id and line.akahu_account_id in aliases)
+                or (not line.akahu_source_account_id and line.id in linked_source_line_ids)
+            ))
+            if unscoped_or_wrong_source:
+                raise UserError(_(
+                    'Akahu transaction ID %s is already on statement line(s) %s with a different or unresolved source account.'
+                ) % (tx_id, ', '.join(map(str, unscoped_or_wrong_source.ids))))
+        expected_import_ids = {'akahu-%s' % tx_id}
+        if source_account:
+            expected_import_ids.add('akahu-src-%s-%s' % (source_account.id, tx_id))
+        mismatched_explicit_keys = explicit.filtered(
+            lambda line: line.unique_import_id
+            and line.unique_import_id.startswith('akahu-')
+            and line.unique_import_id not in expected_import_ids
+        )
+        if mismatched_explicit_keys:
+            raise UserError(_(
+                'Conflicting Akahu identities exist for transaction %s: explicit-ID statement line(s) %s '
+                'have a different Akahu import key. Sync stopped for review.'
+            ) % (tx_id, ', '.join(map(str, mismatched_explicit_keys.ids))))
+        legacy_domain = [
+            ('unique_import_id', 'in', legacy_keys),
+        ]
+        if not source_account:
+            legacy_domain.append(('journal_id', '=', journal_id))
+        legacy = Line.search(legacy_domain)
+        if source_account:
+            linked_source_line_ids = set(self.env['akahu.transaction.identity'].sudo().search([
+                ('source_account_id', '=', source_account.id),
+                ('statement_line_id', 'in', legacy.ids),
+            ]).mapped('statement_line_id').ids) if legacy else set()
+            wrong_source_legacy = legacy.filtered(
+                lambda line: not (
+                    line.akahu_source_account_id == source_account
+                    or (not line.akahu_source_account_id and line.akahu_account_id in aliases)
+                    or (not line.akahu_source_account_id and line.id in linked_source_line_ids)
+                )
+            )
+            if wrong_source_legacy:
+                raise UserError(_(
+                    'Legacy Akahu import key for transaction %s points to a different or unresolved source account.'
+                ) % tx_id)
+        legacy_id_conflicts = legacy.filtered(
+            lambda line: line.akahu_transaction_id and line.akahu_transaction_id != tx_id
+        )
+        if legacy_id_conflicts:
+            raise UserError(_(
+                'Conflicting Akahu identities exist for transaction %s: legacy import key points to '
+                'statement line(s) with different explicit transaction IDs (%s). Sync stopped for review.'
+            ) % (tx_id, ', '.join(map(str, legacy_id_conflicts.ids))))
+        explicit_ids, legacy_ids = set(explicit.ids), set(legacy.ids)
+        if len(explicit_ids) > 1 or len(legacy_ids) > 1 or (explicit_ids and legacy_ids and explicit_ids != legacy_ids):
+            raise UserError(_(
+                'Conflicting Akahu identities exist for transaction %s in journal %s. '
+                'Sync stopped; review the linked statement lines before retrying.'
+            ) % (tx_id, journal_id))
+        return explicit or legacy
+
+    def _search_fingerprint_candidates(self, journal_id, legacy_fingerprint, date_min, date_max, amount_norm, source_account=False):
         if not legacy_fingerprint:
             return self.env['akahu.transaction.identity'], False, 0
-
         try:
             amount_value = float(amount_norm)
         except Exception:
             return self.env['akahu.transaction.identity'], False, 0
-
         domain = [
             ('journal_id', '=', journal_id),
             ('transaction_fingerprint', '=', legacy_fingerprint),
@@ -305,32 +351,37 @@ class AkahuIdentityResolver(models.AbstractModel):
             ('statement_line_id.date', '<=', date_max),
             ('statement_line_id.amount', '=', amount_value),
         ]
+        if source_account:
+            domain.append(('source_account_id', '=', source_account.id))
         Identity = self.env['akahu.transaction.identity'].sudo()
         total = Identity.search_count(domain)
-        overflow = total > self._MAX_FINGERPRINT_CANDIDATES
-        if overflow:
+        if total > self._MAX_FINGERPRINT_CANDIDATES:
             return self.env['akahu.transaction.identity'], True, total
-
         return Identity.search(domain, limit=self._MAX_FINGERPRINT_CANDIDATES), False, total
 
-    def _search_legacy_statement_line_candidates(self, journal_id, date_min, date_max, amount_norm):
+    def _search_legacy_statement_line_candidates(self, journal_id, date_min, date_max, amount_norm, source_account=False):
         try:
             amount_value = float(amount_norm)
         except Exception:
             return self.env['account.bank.statement.line'], False, 0
-
         Line = self.env['account.bank.statement.line'].sudo()
         domain = [
-            ('journal_id', '=', journal_id),
-            ('date', '>=', date_min),
-            ('date', '<=', date_max),
-            ('amount', '=', amount_value),
-            ('akahu_transaction_id', '=', False),
+            ('journal_id', '=', journal_id), ('date', '>=', date_min), ('date', '<=', date_max),
+            ('amount', '=', amount_value), ('akahu_transaction_id', '=', False),
         ]
+        if source_account:
+            aliases = self._source_account_aliases(source_account)
+            scope = ['|', ('akahu_source_account_id', '=', source_account.id)]
+            if aliases:
+                scope.append(('akahu_account_id', 'in', sorted(aliases)))
+            elif journal_id == source_account.journal_id.id:
+                scope.append(('akahu_account_id', '=', False))
+            else:
+                scope.append(('id', '=', 0))
+            domain += scope
         total = Line.search_count(domain)
-        overflow = total > self._MAX_FINGERPRINT_CANDIDATES
-        if overflow:
-            return self.env['account.bank.statement.line'], True, total
+        if total > self._MAX_FINGERPRINT_CANDIDATES:
+            return Line, True, total
         return Line.search(domain, limit=self._MAX_FINGERPRINT_CANDIDATES), False, total
 
     def _get_identity_window_days(self, journal, sync_state=False):
@@ -341,10 +392,7 @@ class AkahuIdentityResolver(models.AbstractModel):
                     return val
             except Exception:
                 pass
-
-        state = self.env['akahu.sync.state'].sudo().search([
-            ('journal_id', '=', journal.id),
-        ], limit=1)
+        state = self.env['akahu.sync.state'].sudo().search([('journal_id', '=', journal.id)], limit=1)
         try:
             val = int(state.identity_match_window_days or 0)
             if val > 0:

@@ -9,6 +9,14 @@ from odoo.tests.common import TransactionCase
 @tagged('post_install', '-at_install')
 class TestPatch4Phase3BSyncIntegration(TransactionCase):
 
+    def setUp(self):
+        super().setUp()
+        # These tests exercise transaction pages, not the live account-status
+        # endpoint, which has separate PATCH5 regression coverage.
+        status_patch = mock.patch.object(type(self.Engine), '_refresh_live_account_status', return_value='ACTIVE')
+        status_patch.start()
+        self.addCleanup(status_patch.stop)
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -129,6 +137,7 @@ class TestPatch4Phase3BSyncIntegration(TransactionCase):
         identity = self.IdentityModel.create({
             'journal_id': journal.id,
             'company_id': self.company.id,
+            'source_account_id': self.AccountModel.search([('journal_id', '=', journal.id)], limit=1).id or False,
             'akahu_transaction_id': tx_id,
             'akahu_account_id': 'ACCOUNT_A',
             'akahu_connection_id': 'CONNECTION_A',
@@ -182,7 +191,7 @@ class TestPatch4Phase3BSyncIntegration(TransactionCase):
         self.assertTrue(new_identity)
         self.assertEqual(new_identity.statement_line_id.id, existing_line.id)
 
-    def test_fingerprint_high_skips_create_and_associates(self):
+    def test_custom_fingerprint_high_cannot_suppress_distinct_id(self):
         account = self._make_account('fingerprint-high')
         existing_line, existing_identity = self._create_existing_line_and_identity(account.journal_id, tx_id='tx_old_fp')
 
@@ -205,16 +214,17 @@ class TestPatch4Phase3BSyncIntegration(TransactionCase):
                 with mock.patch.object(type(self.env['akahu.identity.resolver']), 'resolve_transaction_identity', return_value=resolver_result):
                     self.Engine.sync_account(account, trigger_source='manual_account')
 
-        self.assertEqual(self._line_count(account.journal_id), 1)
+        self.assertEqual(self._line_count(account.journal_id), 2)
         associated = self.IdentityModel.search([
             ('journal_id', '=', account.journal_id.id),
             ('akahu_transaction_id', '=', 'tx_new_fp'),
         ], limit=1)
         self.assertTrue(associated)
-        self.assertEqual(associated.statement_line_id.id, existing_line.id)
+        self.assertNotEqual(associated.statement_line_id.id, existing_line.id)
 
         run = self.SyncRun.search([('journal_id', '=', account.journal_id.id)], order='id desc', limit=1)
-        self.assertEqual(run.transactions_skipped_fingerprint, 1)
+        self.assertEqual(run.transactions_skipped_fingerprint, 0)
+        self.assertEqual(run.possible_duplicates, 1)
 
     def test_possible_duplicate_creates_line_identity_and_finding(self):
         account = self._make_account('possible-dup')
@@ -394,7 +404,7 @@ class TestPatch4Phase3BSyncIntegration(TransactionCase):
         run = self.SyncRun.search([('journal_id', '=', account.journal_id.id)], order='id desc', limit=1)
         self.assertEqual(run.possible_duplicates, 1)
 
-    def test_legacy_existing_line_is_claimed_not_duplicated(self):
+    def test_unidentified_legacy_line_is_not_claimed_by_fingerprint(self):
         account = self._make_account('legacy-claim')
         legacy_vals = {
             'journal_id': account.journal_id.id,
@@ -420,8 +430,8 @@ class TestPatch4Phase3BSyncIntegration(TransactionCase):
             with mock.patch.object(type(self.credential), '_api_get', return_value=payload):
                 result = self.Engine.sync_account(account, trigger_source='manual_account')
 
-        self.assertEqual(result.get('imported'), 0)
-        self.assertEqual(self.LineModel.search_count([('journal_id', '=', account.journal_id.id)]), 1)
+        self.assertEqual(result.get('imported'), 1)
+        self.assertEqual(self.LineModel.search_count([('journal_id', '=', account.journal_id.id)]), 2)
 
         legacy_line.invalidate_recordset([
             'akahu_transaction_id',
@@ -429,14 +439,12 @@ class TestPatch4Phase3BSyncIntegration(TransactionCase):
             'akahu_identity_match_type',
             'akahu_identity_confidence',
         ])
-        self.assertEqual(legacy_line.akahu_transaction_id, 'tx_legacy_claim')
-        self.assertEqual(legacy_line.unique_import_id, 'akahu-tx_legacy_claim')
-        self.assertEqual(legacy_line.akahu_identity_match_type, 'fingerprint_high')
-        self.assertEqual(legacy_line.akahu_identity_confidence, 'high')
+        self.assertFalse(legacy_line.akahu_transaction_id)
+        self.assertFalse(legacy_line.unique_import_id)
 
         identity = self.IdentityModel.search([
             ('journal_id', '=', account.journal_id.id),
             ('akahu_transaction_id', '=', 'tx_legacy_claim'),
         ], limit=1)
         self.assertTrue(identity)
-        self.assertEqual(identity.statement_line_id.id, legacy_line.id)
+        self.assertNotEqual(identity.statement_line_id.id, legacy_line.id)

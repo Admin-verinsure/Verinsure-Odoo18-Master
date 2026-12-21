@@ -567,7 +567,7 @@ class TestPatch3CursorRecovery(TransactionCase):
         state = self.Engine._get_or_create_sync_state(account)
         state.write({'last_successful_transaction_date': '2026-08-12 00:00:00'})
 
-        with mock.patch.object(type(self.Engine), '_try_acquire_journal_lock', return_value=False):
+        with mock.patch.object(type(self.Engine), '_try_acquire_source_account_lock', return_value=False):
             result = self.Engine.sync_account(account, trigger_source='cron')
 
         self.assertTrue(result.get('skipped_lock'))

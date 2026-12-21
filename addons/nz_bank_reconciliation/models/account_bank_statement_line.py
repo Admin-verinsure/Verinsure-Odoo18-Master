@@ -31,6 +31,14 @@ class AccountBankStatementLine(models.Model):
         copy=False,
         index=True,
     )
+    akahu_source_account_id = fields.Many2one(
+        'akahu.account',
+        string='Akahu Source Account',
+        copy=False,
+        index=True,
+        ondelete='restrict',
+        help='Stable Odoo source account used to scope the Akahu transaction ID, independent of destination journal routing.',
+    )
     akahu_account_id = fields.Char(
         string='Akahu Account ID',
         copy=False,
@@ -88,6 +96,11 @@ class AccountBankStatementLine(models.Model):
     )
 
     _sql_constraints = [
+        (
+            'akahu_transaction_source_uniq',
+            'unique(akahu_transaction_id)',
+            'This Akahu transaction ID has already been imported.',
+        ),
         (
             'unique_import_id_uniq',
             'unique(unique_import_id, journal_id)',

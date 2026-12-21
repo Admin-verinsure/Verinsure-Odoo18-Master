@@ -20,6 +20,13 @@ class AkahuTransactionIdentity(models.Model):
         required=True,
         index=True,
     )
+    source_account_id = fields.Many2one(
+        'akahu.account',
+        string='Source Akahu Account',
+        ondelete='restrict',
+        index=True,
+        help='Stable Odoo Akahu-account scope; unlike remote account/connection IDs, this survives reauthorization.',
+    )
 
     akahu_transaction_id = fields.Char(string='Akahu Transaction ID', index=True)
     akahu_account_id = fields.Char(string='Akahu Account ID', index=True)
@@ -90,8 +97,8 @@ class AkahuTransactionIdentity(models.Model):
 
     _sql_constraints = [
         (
-            'akahu_tx_identity_journal_txid_uniq',
-            'unique(journal_id, akahu_transaction_id)',
-            'Akahu transaction identity already exists for this journal.',
+            'akahu_tx_identity_source_txid_uniq',
+            'unique(akahu_transaction_id)',
+            'Akahu transaction identity already exists.',
         ),
     ]
