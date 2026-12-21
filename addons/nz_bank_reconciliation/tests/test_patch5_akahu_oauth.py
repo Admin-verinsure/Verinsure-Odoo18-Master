@@ -395,6 +395,86 @@ class TestPatch5AkahuOAuth(TransactionCase):
             self.credential.action_test_connection()
         api_mock.assert_called_once()
 
+    def test_test_connection_401_survives_record_reload_and_stops_polling(self):
+        self.credential.write({
+            'user_access_token': 'user_token_revoked',
+            'connection_status': 'ok',
+        })
+        account = self._make_account('persist401')
+        account.write({'user_token': 'user_token_revoked', 'akahu_status': 'ACTIVE'})
+
+        class Response:
+            status_code = 401
+            text = '{"error": "revoked"}'
+            headers = {}
+
+        with mock.patch('requests.get', return_value=Response()) as get_mock:
+            # This must return normally, not raise an RPC error which rolls
+            # back all writes made during the request.
+            result = self.credential.action_test_connection()
+            self.assertEqual(result['params']['type'], 'danger')
+            self.assertTrue(result['params']['sticky'])
+            self.env.flush_all()
+            self.env.invalidate_all()
+            self.assertEqual(self.credential.connection_status, 'error')
+            self.assertFalse(self.credential._get_user_access_token())
+            self.assertEqual(account.akahu_status, 'DISCONNECTED')
+            self.assertFalse(account.user_token)
+
+            self.credential.action_test_connection()
+            self.env['akahu.sync.engine'].sudo().cron_sync_all()
+            get_mock.assert_called_once()
+
+    def test_cron_stops_selected_accounts_after_credential_invalidation(self):
+        self.credential.write({'connection_status': 'ok'})
+        for suffix in ('revoked_a', 'revoked_b'):
+            account = self._make_account(suffix)
+            account.write({'akahu_status': 'ACTIVE'})
+        engine = self.env['akahu.sync.engine'].sudo()
+        calls = []
+
+        def fake_sync(account, trigger_source='manual'):
+            if account.credential_id == self.credential:
+                calls.append(account.id)
+                self.credential._invalidate_user_access('Access revoked. Reconnect Akahu.')
+                raise UserError('Akahu authentication failed (401).')
+            return {'imported': 0}
+
+        with mock.patch.object(type(engine), 'sync_account', side_effect=fake_sync):
+            engine.cron_sync_all()
+        self.assertEqual(len(calls), 1)
+
+    def test_identity_lookup_invalidation_cannot_restore_connected_status(self):
+        self.credential.write({'connection_status': 'ok'})
+
+        def invalidate_identity(token):
+            self.credential._invalidate_user_access('Access revoked. Reconnect Akahu.')
+
+        with mock.patch.object(type(self.credential), '_api_get', return_value={'items': []}):
+            with mock.patch.object(type(self.credential), '_check_akahu_user_identity', side_effect=invalidate_identity):
+                result = self.credential.action_test_connection()
+        self.assertEqual(result['params']['type'], 'danger')
+        self.assertEqual(self.credential.connection_status, 'error')
+        self.assertFalse(self.credential.has_user_token)
+
+    def test_empty_token_is_blocked_without_polling_but_new_oauth_token_is_allowed(self):
+        self.credential._invalidate_user_access('Access revoked. Reconnect Akahu.')
+
+        class Response:
+            status_code = 200
+            text = '{"success": true, "items": []}'
+            headers = {}
+
+            def json(self):
+                return {'success': True, 'items': []}
+
+        with mock.patch('requests.get', return_value=Response()) as get_mock:
+            with self.assertRaisesRegex(UserError, 'disconnected'):
+                self.credential._api_get('', '/accounts')
+            get_mock.assert_not_called()
+            self.credential._fetch_oauth_accounts('user_token_reconnected')
+            get_mock.assert_called_once()
+
     def test_callback_rejects_invalid_state(self):
         controller = AkahuOAuthController()
         fake_request = self._mock_request(self._callback_state())

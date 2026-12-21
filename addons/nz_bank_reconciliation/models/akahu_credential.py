@@ -763,6 +763,8 @@ class AkahuCredential(models.Model):
         Accepts the already-decrypted user_token string.
         """
         self.ensure_one()
+        if not user_token_plain:
+            raise UserError(_('Akahu is disconnected. Reconnect Akahu before making further requests.'))
         return {
             'Authorization': 'Bearer %s' % user_token_plain,
             'X-Akahu-Id': self._get_app_token(),
@@ -949,12 +951,18 @@ class AkahuCredential(models.Model):
             if not plain_token:
                 raise ValidationError(_('App Token is required.'))
             if not user_token:
+                if self.connection_status == 'error':
+                    raise UserError(self.error_message or _('Akahu is disconnected. Reconnect to resume sync.'))
                 raise ValidationError(_('User Access Token is required.'))
             if not plain_token.startswith('app_token_'):
                 raise ValidationError(_('App Token must start with "app_token_"'))
 
             data = self._api_get(user_token, '/accounts')
             self._check_akahu_user_identity(user_token)
+            # Identity discovery can encounter a 401 and invalidate access.
+            # Never overwrite that state with Connected afterwards.
+            if not self._get_user_access_token():
+                raise UserError(self.error_message or _('Akahu is disconnected. Reconnect to resume sync.'))
             count = len(data.get('items', []))
             message = _('Connected! Found %d account(s) on Akahu.') % count
             notif_type = 'success'
@@ -984,4 +992,16 @@ class AkahuCredential(models.Model):
                 'last_tested': fields.Datetime.now(),
                 'error_message': _redact_secret(str(e)[:256]),
             })
-            raise
+            # A raised RPC exception rolls back the invalidation and these
+            # writes. Return normally so Odoo commits the disconnected state.
+            return {
+                'type': 'ir.actions.client',
+                'tag': 'display_notification',
+                'params': {
+                    'title': _('Akahu Connection Failed'),
+                    'message': self.error_message,
+                    'type': 'danger',
+                    'sticky': True,
+                    'next': {'type': 'ir.actions.client', 'tag': 'reload'},
+                },
+            }

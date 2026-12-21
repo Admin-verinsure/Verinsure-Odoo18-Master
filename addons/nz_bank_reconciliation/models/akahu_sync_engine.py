@@ -383,9 +383,17 @@ class AkahuSyncEngine(models.Model):
             ('active', '=', True),
             ('akahu_status', 'not in', ['INACTIVE', 'DISCONNECTED']),
             ('credential_id.active', '=', True),
+            '|',
+            ('credential_id.connection_status', '!=', 'error'),
+            ('credential_id.user_access_token', '!=', False),
         ])
         total_imported = 0
         for account in accounts:
+            # A 401 on an earlier account invalidates the whole credential.
+            # The initial search may already have selected its other accounts.
+            credential = account.credential_id
+            if credential.connection_status == 'error' and not credential.has_user_token:
+                continue
             try:
                 result = self.sync_account(account, trigger_source='cron')
                 if result.get('skipped_lock'):
@@ -454,6 +462,8 @@ class AkahuSyncEngine(models.Model):
             raise AccessError(_('This action is restricted to Accounting Managers.'))
 
         cred = akahu_account.credential_id
+        if cred.connection_status == 'error' and not cred.has_user_token:
+            raise UserError(_('Akahu is disconnected. Reconnect Akahu before syncing this account.'))
         state = self.sudo()._get_or_create_sync_state(akahu_account)
         sync_run = self.sudo()._create_sync_run(akahu_account, state, trigger_source=trigger_source)
         sync_cfg = self._get_sync_config()
