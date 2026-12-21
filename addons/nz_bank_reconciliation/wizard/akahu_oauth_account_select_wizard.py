@@ -128,6 +128,10 @@ class AkahuOAuthAccountSelectWizard(models.TransientModel):
                     'akahu_account_name': option.account_name,
                     'akahu_formatted_account': option.formatted_account,
                     'akahu_status': option.akahu_status or 'UNKNOWN',
+                    'api_connection_status': 'untested',
+                    'api_last_checked': False,
+                    'status_error_code': False,
+                    'status_error_message': False,
                 }
                 if target_account:
                     target_account.write(vals)

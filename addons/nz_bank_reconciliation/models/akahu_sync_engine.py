@@ -5,6 +5,7 @@ from datetime import datetime, timezone, timedelta
 from psycopg2 import IntegrityError
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError
+from .akahu_credential import AkahuAPIError, AkahuAccountStatusError
 from ..utils.log_redaction import sanitize_log_value
 
 # BUG-01 FIX: Hard cap on paginated fetches. If Akahu ever returns a circular
@@ -334,33 +335,47 @@ class AkahuSyncEngine(models.Model):
         """
         akahu_account.ensure_one()
         credential = akahu_account.credential_id
-        data = credential._api_get(akahu_account._get_user_token(), '/accounts')
+        scoped_credential = credential.with_context(
+            akahu_account_id=akahu_account.id,
+            akahu_token_scope='account' if akahu_account.sudo().user_token else 'credential',
+        )
+        data = scoped_credential._api_get(akahu_account._get_user_token(), '/accounts')
         items = data.get('items') or []
 
         matched = None
         if akahu_account.akahu_account_id:
             matched = next((item for item in items if item.get('_id') == akahu_account.akahu_account_id), None)
             if not matched:
-                akahu_account.sudo().write({'akahu_status': 'DISCONNECTED'})
-                raise UserError(_(
-                    'Akahu account ID "%s" was not found in the response from Akahu. '
-                    'The account may have been disconnected.'
+                akahu_account.sudo().write({
+                    'api_connection_status': 'unknown',
+                    'status_error_code': False,
+                    'status_error_message': _('Account was absent from the Akahu /accounts response; status could not be verified.'),
+                })
+                raise AkahuAccountStatusError(_(
+                    'Akahu account ID "%s" was not returned. Verify the account mapping and permissions.'
                 ) % akahu_account.akahu_account_id)
         elif len(items) == 1:
             matched = items[0]
         elif len(items) == 0:
-            akahu_account.sudo().write({'akahu_status': 'DISCONNECTED'})
-            raise UserError(_('No accounts found for this User Token on Akahu.'))
+            akahu_account.sudo().write({
+                'api_connection_status': 'unknown',
+                'status_error_message': _('No accounts returned; bank status could not be verified.'),
+            })
+            raise AkahuAccountStatusError(_('No accounts returned by Akahu; bank status could not be verified.'))
         else:
             # Keep behavior safe and explicit when mapping is ambiguous.
-            raise UserError(_(
+            raise AkahuAccountStatusError(_(
                 'This User Token grants access to %d Akahu accounts. '
                 'Set the Akahu Account ID before running sync.'
             ) % len(items))
 
-        status = matched.get('status') or 'UNKNOWN'
+        status = matched.get('status') if matched.get('status') in ('ACTIVE', 'INACTIVE') else 'UNKNOWN'
         vals = {
             'akahu_status': status,
+            'api_connection_status': 'connected',
+            'status_last_checked': fields.Datetime.now(),
+            'status_error_code': False,
+            'status_error_message': False,
             'akahu_account_id': matched.get('_id') or akahu_account.akahu_account_id,
             'akahu_account_name': matched.get('name') or akahu_account.akahu_account_name,
             'akahu_formatted_account': matched.get('formatted_account') or akahu_account.akahu_formatted_account,
@@ -403,21 +418,21 @@ class AkahuSyncEngine(models.Model):
             ('active', '=', True),
             ('akahu_status', 'not in', ['INACTIVE', 'DISCONNECTED']),
             ('credential_id.active', '=', True),
-            '|',
-            ('credential_id.connection_status', '!=', 'error'),
-            ('credential_id.user_access_token', '!=', False),
+            ('api_connection_status', 'not in', ['auth_failed', 'disconnected']),
         ])
         total_imported = 0
         for account in accounts:
             # A 401 on an earlier account invalidates the whole credential.
             # The initial search may already have selected its other accounts.
             credential = account.credential_id
-            if credential.connection_status == 'error' and not credential.has_user_token:
+            if account.api_connection_status in ('auth_failed', 'disconnected'):
                 continue
             try:
                 result = self.sync_account(account, trigger_source='cron')
                 if result.get('skipped_lock'):
                     continue
+                if result.get('failed') or result.get('skipped_disconnected'):
+                    raise UserError(_('Akahu synchronization did not complete successfully. Check the sync logs.'))
                 total_imported += result.get('imported', 0)
                 account.sudo().write({
                     'sync_failure_count': 0,
@@ -482,8 +497,6 @@ class AkahuSyncEngine(models.Model):
             raise AccessError(_('This action is restricted to Accounting Managers.'))
 
         cred = akahu_account.credential_id
-        if cred.connection_status == 'error' and not cred.has_user_token:
-            raise UserError(_('Akahu is disconnected. Reconnect Akahu before syncing this account.'))
         state = self.sudo()._get_or_create_sync_state(akahu_account)
         sync_run = self.sudo()._create_sync_run(akahu_account, state, trigger_source=trigger_source)
         sync_cfg = self._get_sync_config()
@@ -549,18 +562,13 @@ class AkahuSyncEngine(models.Model):
                 'lock_owner_run_id': sync_run.id,
             })
 
-            account_id = akahu_account.akahu_account_id
-            if not account_id:
-                akahu_account.action_refresh_account_info()
-                account_id = akahu_account.akahu_account_id
-                sync_run.sudo().write({'current_akahu_account_id': account_id or False})
-
             live_status = self._refresh_live_account_status(akahu_account)
-            if live_status in ('INACTIVE', 'DISCONNECTED'):
-                raise UserError(_(
+            account_id = akahu_account.akahu_account_id
+            if live_status != 'ACTIVE':
+                raise AkahuAccountStatusError(_(
                     'Account %s is %s on Akahu. '
-                    'The user must reconnect via the Akahu OAuth flow.'
-                ) % (akahu_account.name, live_status or 'INACTIVE'))
+                    'Sync requires a verified active account.'
+                ) % (akahu_account.name, live_status or 'UNKNOWN'))
 
             account_changed = bool(
                 account_id
@@ -714,16 +722,20 @@ class AkahuSyncEngine(models.Model):
                 )
 
                 try:
-                    data = cred._api_get(akahu_account._get_user_token(), path, params=params)
+                    scoped_credential = cred.with_context(
+                        akahu_account_id=akahu_account.id,
+                        akahu_token_scope='account' if akahu_account.sudo().user_token else 'credential',
+                    )
+                    data = scoped_credential._api_get(akahu_account._get_user_token(), path, params=params)
                 except UserError as e:
                     if '404' in str(e):
-                        akahu_account.write({'akahu_status': 'DISCONNECTED'})
-                        return {
-                            'imported': 0,
-                            'fetched': 0,
-                            'failed': 0,
-                            'skipped_disconnected': True,
-                        }
+                        # A transaction-endpoint 404 is not a successful,
+                        # authoritative /accounts status response.
+                        akahu_account.sudo().write({
+                            'api_connection_status': 'unknown',
+                            'status_error_code': 404,
+                            'status_error_message': _sanitize_error_text(str(e)),
+                        })
                     raise
 
                 items = data.get('items', [])
@@ -1105,7 +1117,18 @@ class AkahuSyncEngine(models.Model):
                     'identity_match_type': self._dominant_identity_match_type(decision_counts),
                     'recovery_limit_hit': recovery_limit_hit,
                     'failure_reason': failure_reason or 'exception',
-                    'error_message': _sanitize_error_text(str(e)),
+                    'error_message': str(e) if isinstance(e, (AkahuAPIError, AkahuAccountStatusError)) else _('Synchronization failed; check server logs.'),
+                })
+            if trigger_source != 'cron' and isinstance(e, (AkahuAPIError, AkahuAccountStatusError)):
+                # The manual button catches this exception and returns a
+                # notification action, so this audit row commits with the RPC.
+                self.env['akahu.sync.log'].sudo().create({
+                    'akahu_account_id': akahu_account.id,
+                    'company_id': akahu_account.company_id.id,
+                    'status': 'error',
+                    'transactions_fetched': total_fetched,
+                    'transactions_imported': total_imported,
+                    'error_message': str(e),
                 })
             raise
         finally:

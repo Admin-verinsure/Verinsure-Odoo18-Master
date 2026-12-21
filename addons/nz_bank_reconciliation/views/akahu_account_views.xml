@@ -17,14 +17,14 @@
                             type="object"
                             class="btn-primary"
                             icon="fa-download"
-                            invisible="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED'"/>
+                            invisible="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED' or api_connection_status == 'disconnected' or api_connection_status == 'auth_failed'"/>
 
                     <button name="action_reconnect_akahu"
                             string="Reconnect Akahu"
                             type="object"
                             class="btn-warning"
                             icon="fa-plug"
-                            invisible="akahu_status != 'INACTIVE' and akahu_status != 'DISCONNECTED'"/>
+                            invisible="akahu_status != 'INACTIVE' and akahu_status != 'DISCONNECTED' and api_connection_status != 'disconnected' and api_connection_status != 'auth_failed'"/>
                 </header>
 
                 <sheet>
@@ -40,6 +40,22 @@
                             The bank account owner must reconnect via the Akahu OAuth flow.
                             No new transactions will be synced until this is resolved.
                         </div>
+                    </div>
+
+                    <div class="alert alert-danger" role="alert"
+                         invisible="api_connection_status != 'auth_failed' and api_connection_status != 'disconnected'">
+                        <i class="fa fa-exclamation-circle me-2"/>
+                        <strong>Akahu API is not connected.</strong>
+                        Bank-account status below is the last status confirmed by Akahu; it was not changed by this authentication failure.
+                        Reconnect or correct the App ID, permissions, or User Access Token.
+                        <div invisible="not status_error_message"><field name="status_error_message" readonly="1"/></div>
+                    </div>
+                    <div class="alert alert-warning" role="alert"
+                         invisible="api_connection_status != 'unknown' and api_connection_status != 'error'">
+                        <i class="fa fa-exclamation-triangle me-2"/>
+                        <strong>Akahu connection could not be verified.</strong>
+                        The last confirmed bank-account status is preserved and may be stale.
+                        <div invisible="not status_error_message"><field name="status_error_message" readonly="1"/></div>
                     </div>
 
                     <div class="oe_title">
@@ -64,9 +80,18 @@
                             <field name="akahu_account_id"/>
                             <field name="akahu_status"
                                    widget="badge"
-                                   decoration-success="akahu_status == 'ACTIVE'"
+                                decoration-success="akahu_status == 'ACTIVE' and api_connection_status == 'connected'"
                                    decoration-danger="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED'"
-                                   decoration-warning="akahu_status == 'UNKNOWN'"/>
+                                decoration-warning="akahu_status == 'UNKNOWN' or (akahu_status == 'ACTIVE' and api_connection_status != 'connected')"/>
+                            <field name="api_connection_status"
+                                widget="badge"
+                                decoration-success="api_connection_status == 'connected'"
+                                decoration-danger="api_connection_status == 'auth_failed' or api_connection_status == 'disconnected'"
+                                decoration-warning="api_connection_status == 'unknown' or api_connection_status == 'error' or api_connection_status == 'untested'"/>
+                            <field name="api_last_checked"/>
+                            <field name="status_last_checked"/>
+                            <field name="status_error_code"/>
+                            <field name="status_error_message" invisible="not status_error_message"/>
                             <field name="balance_available"/>
                         </group>
                     </group>
@@ -93,9 +118,10 @@
         <field name="model">akahu.account</field>
         <field name="arch" type="xml">
             <list string="Akahu Bank Accounts"
-                  decoration-danger="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED'"
-                  decoration-success="akahu_status == 'ACTIVE'"
-                  decoration-muted="akahu_status == 'UNKNOWN'">
+                decoration-danger="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED' or api_connection_status == 'auth_failed' or api_connection_status == 'disconnected'"
+                decoration-success="akahu_status == 'ACTIVE' and api_connection_status == 'connected'"
+                decoration-warning="api_connection_status == 'unknown' or api_connection_status == 'error'"
+                decoration-muted="akahu_status == 'UNKNOWN'">
 
                 <field name="company_id" optional="show"/>
                 <field name="bank_name"/>
@@ -105,9 +131,14 @@
 
                 <field name="akahu_status"
                        widget="badge"
-                       decoration-success="akahu_status == 'ACTIVE'"
+                      decoration-success="akahu_status == 'ACTIVE' and api_connection_status == 'connected'"
                        decoration-danger="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED'"
-                       decoration-warning="akahu_status == 'UNKNOWN'"/>
+                      decoration-warning="akahu_status == 'UNKNOWN' or (akahu_status == 'ACTIVE' and api_connection_status != 'connected')"/>
+                  <field name="api_connection_status"
+                      widget="badge"
+                      decoration-success="api_connection_status == 'connected'"
+                      decoration-danger="api_connection_status == 'auth_failed' or api_connection_status == 'disconnected'"
+                      decoration-warning="api_connection_status == 'unknown' or api_connection_status == 'error' or api_connection_status == 'untested'"/>
 
                 <field name="balance_available"/>
                 <field name="last_synced"/>
@@ -117,14 +148,14 @@
                         string="Sync"
                         icon="fa-download"
                         class="btn-sm btn-primary"
-                        invisible="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED'"/>
+                        invisible="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED' or api_connection_status == 'disconnected' or api_connection_status == 'auth_failed'"/>
 
                 <button name="action_reconnect_akahu"
                         type="object"
                         string="Reconnect"
                         icon="fa-plug"
                         class="btn-sm btn-warning"
-                        invisible="akahu_status != 'INACTIVE' and akahu_status != 'DISCONNECTED'"/>
+                        invisible="akahu_status != 'INACTIVE' and akahu_status != 'DISCONNECTED' and api_connection_status != 'disconnected' and api_connection_status != 'auth_failed'"/>
 
                 <button name="action_refresh_account_info"
                         type="object"

@@ -2,6 +2,7 @@
 import logging
 from odoo import models, fields, api, _
 from ..utils.log_redaction import sanitize_log_value
+from .akahu_credential import AkahuAPIError, AkahuAccountStatusError
 
 _logger = logging.getLogger(__name__)
 
@@ -174,6 +175,11 @@ class AccountJournalAkahuExtend(models.Model):
                     akahu_account,
                     trigger_source='manual_journal',
                 )
+                if result.get('failed') or result.get('skipped_lock') or result.get('skipped_disconnected'):
+                    return {
+                        'type': 'ir.actions.client', 'tag': 'display_notification',
+                        'params': {'title': _('Fetch Incomplete'), 'message': _('Synchronization did not complete successfully. Check the Akahu sync logs.'), 'type': 'warning', 'sticky': True},
+                    }
                 total_imported += result.get('imported', 0)
                 company_ids_synced.add(akahu_account.company_id.id)
                 _logger.info(
@@ -182,7 +188,7 @@ class AccountJournalAkahuExtend(models.Model):
                     sanitize_log_value(self.name),
                     sanitize_log_value(akahu_account.company_id.name),
                 )
-            except Exception as e:
+            except (AkahuAPIError, AkahuAccountStatusError) as e:
                 _logger.error(
                     "Akahu fetch failed for journal %s: %s",
                     sanitize_log_value(self.name),

@@ -2,7 +2,9 @@
 import logging
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError, AccessError
-from .akahu_credential import _encrypt_token, _decrypt_token
+from .akahu_credential import (
+    AkahuAPIError, AkahuAccountStatusError, _encrypt_token, _decrypt_token, _redact_secret,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -93,6 +95,18 @@ class AkahuAccount(models.Model):
         ('DISCONNECTED', 'Disconnected'),
         ('UNKNOWN', 'Unknown'),
     ], string='Akahu Status', default='UNKNOWN', readonly=True)
+    api_connection_status = fields.Selection([
+        ('untested', 'Not Verified'),
+        ('connected', 'Connected'),
+        ('auth_failed', 'Authentication / Authorization Failed'),
+        ('disconnected', 'Disconnected / Revoked'),
+        ('unknown', 'Connection Unverified'),
+        ('error', 'Connection Error'),
+    ], string='API Connection', default='untested', readonly=True, copy=False)
+    api_last_checked = fields.Datetime(string='API Connection Last Checked', readonly=True, copy=False)
+    status_last_checked = fields.Datetime(string='Account Status Last Verified', readonly=True, copy=False)
+    status_error_code = fields.Integer(string='Last API HTTP Status', readonly=True, copy=False)
+    status_error_message = fields.Char(string='Last API Check', readonly=True, copy=False)
     balance_available = fields.Float(string='Available Balance (NZD)', readonly=True)
     last_refreshed = fields.Datetime(string='Last Refreshed by Akahu', readonly=True)
     last_synced = fields.Datetime(string='Last Synced to Odoo', readonly=True)
@@ -221,10 +235,19 @@ class AkahuAccount(models.Model):
 
         self.ensure_one()
         cred = self.credential_id
+        scoped_credential = cred.with_context(
+            akahu_account_id=self.id,
+            akahu_token_scope='account' if self.sudo().user_token else 'credential',
+        )
         try:
-            data = cred._api_get(self._get_user_token(), '/accounts')
-        except Exception as e:
-            raise UserError(_('Failed to fetch Akahu accounts: %s') % str(e))
+            data = scoped_credential._api_get(self._get_user_token(), '/accounts')
+        except AkahuAPIError as e:
+            message = str(e)
+            return self._connection_notification(
+                _('Akahu Account Status Not Refreshed'),
+                message or _('Akahu account status could not be verified.'),
+                level='danger', reload=True,
+            )
 
         items = data.get('items', [])
         matched = None
@@ -233,16 +256,23 @@ class AkahuAccount(models.Model):
             # Known ID — find exact match
             matched = next((i for i in items if i.get('_id') == self.akahu_account_id), None)
             if not matched:
-                self.write({'akahu_status': 'DISCONNECTED'})
-                raise UserError(_(
-                    'Akahu account ID "%s" was not found in the response from Akahu. '
-                    'The account may have been disconnected.'
-                ) % self.akahu_account_id)
+                message = _('Akahu account was not returned by the /accounts response. Its status could not be verified; review its mapping and permissions.')
+                self.write({
+                    'api_connection_status': 'unknown',
+                    'status_error_code': False,
+                    'status_error_message': message,
+                })
+                return self._connection_notification(_('Akahu Account Not Found'), message, level='warning', reload=True)
         else:
             # First-time resolution
             if len(items) == 0:
-                self.write({'akahu_status': 'DISCONNECTED'})
-                raise UserError(_('No accounts found for this User Token on Akahu.'))
+                message = _('Akahu connection succeeded, but returned no accounts. The existing bank account status was not changed.')
+                self.write({
+                    'api_connection_status': 'unknown',
+                    'status_error_code': False,
+                    'status_error_message': message,
+                })
+                return self._connection_notification(_('No Akahu Accounts Found'), message, level='warning', reload=True)
             if len(items) == 1:
                 # Unambiguous — safe to auto-select
                 matched = items[0]
@@ -253,19 +283,24 @@ class AkahuAccount(models.Model):
                     '%s (%s)' % (i.get('_id', '?'), i.get('name', '?'))
                     for i in items
                 )
-                raise UserError(_(
+                message = _(
                     'This User Token grants access to %d Akahu accounts:\n\n%s\n\n'
                     'Please enter the correct "Akahu Account ID" (acc_...) in the '
                     '"Akahu Account ID" field, then refresh again.'
-                ) % (len(items), available))
+                ) % (len(items), available)
+                return self._connection_notification(_('Select Akahu Account'), message, level='warning', reload=True)
 
         vals = {
             'akahu_account_id': matched.get('_id'),
             'akahu_account_name': matched.get('name'),
             'akahu_formatted_account': matched.get('formatted_account'),
             'bank_name': matched.get('connection', {}).get('name'),
-            'akahu_status': matched.get('status', 'UNKNOWN'),
+            'akahu_status': matched.get('status') if matched.get('status') in ('ACTIVE', 'INACTIVE') else 'UNKNOWN',
             'balance_available': matched.get('balance', {}).get('available', 0.0),
+            'api_connection_status': 'connected',
+            'status_last_checked': fields.Datetime.now(),
+            'status_error_code': False,
+            'status_error_message': False,
         }
         refreshed_ts = matched.get('refreshed', {}).get('transactions')
         if refreshed_ts:
@@ -288,8 +323,21 @@ class AkahuAccount(models.Model):
                 ),
                 'type': 'success' if vals['akahu_status'] == 'ACTIVE' else 'warning',
                 'sticky': vals['akahu_status'] in ('INACTIVE', 'DISCONNECTED'),
+                'next': {'type': 'ir.actions.client', 'tag': 'reload'},
             }
         }
+
+    def _connection_notification(self, title, message, level='warning', reload=False):
+        self.ensure_one()
+        params = {
+            'title': title,
+            'message': message,
+            'type': level,
+            'sticky': True,
+        }
+        if reload:
+            params['next'] = {'type': 'ir.actions.client', 'tag': 'reload'}
+        return {'type': 'ir.actions.client', 'tag': 'display_notification', 'params': params}
 
     def action_sync_transactions(self):
         """Manual trigger to sync transactions for this account."""
@@ -302,7 +350,17 @@ class AkahuAccount(models.Model):
 
         self.ensure_one()
         engine = self.env['akahu.sync.engine']
-        result = engine.sync_account(self, trigger_source='manual_account')
+        try:
+            result = engine.sync_account(self, trigger_source='manual_account')
+        except (AkahuAPIError, AkahuAccountStatusError) as exc:
+            message = str(exc)
+            return self._connection_notification(_('Akahu Sync Failed'), message, level='danger', reload=True)
+        if result.get('failed') or result.get('skipped_lock') or result.get('skipped_disconnected'):
+            return self._connection_notification(
+                _('Akahu Sync Incomplete'),
+                _('The synchronization did not complete successfully. Check the Akahu sync logs.'),
+                level='warning', reload=True,
+            )
         return {
             'type': 'ir.actions.client',
             'tag': 'display_notification',
@@ -312,5 +370,6 @@ class AkahuAccount(models.Model):
                     result.get('imported', 0), self.name
                 ),
                 'type': 'success',
+                'next': {'type': 'ir.actions.client', 'tag': 'reload'},
             }
         }
