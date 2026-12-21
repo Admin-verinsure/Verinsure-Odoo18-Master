@@ -200,7 +200,7 @@ class TestPatch4IdentityResolver(TransactionCase):
         self.assertEqual(result['old_akahu_account_id'], 'acc_old_123')
         self.assertEqual(result['new_akahu_account_id'], 'acc_new_789')
 
-    def test_04_one_strong_candidate_returns_fingerprint_high(self):
+    def test_04_one_strong_candidate_requires_review_for_distinct_id(self):
         journal = self._next_journal('fp-high')
         meta = {
             'particulars': 'Client A',
@@ -230,8 +230,8 @@ class TestPatch4IdentityResolver(TransactionCase):
             incoming_akahu_connection_id='conn_old_1',
         )
 
-        self.assertEqual(result['resolution_type'], 'fingerprint_high')
-        self.assertEqual(result['confidence'], 'high')
+        self.assertEqual(result['resolution_type'], 'possible_duplicate')
+        self.assertEqual(result['confidence'], 'medium')
         self.assertEqual(result['existing_statement_line_id'], line.id)
         self.assertEqual(result['existing_identity_id'], identity.id)
 
@@ -334,7 +334,7 @@ class TestPatch4IdentityResolver(TransactionCase):
 
         self.assertEqual(result['resolution_type'], 'new')
 
-    def test_10_incident_replay_high_only_with_sufficient_evidence(self):
+    def test_10_incident_replay_with_distinct_id_requires_review(self):
         journal = self._next_journal('incident-175')
         meta = {
             'particulars': 'Membership',
@@ -364,7 +364,7 @@ class TestPatch4IdentityResolver(TransactionCase):
             incoming_akahu_connection_id='conn_old_1',
         )
 
-        self.assertEqual(result['resolution_type'], 'fingerprint_high')
+        self.assertEqual(result['resolution_type'], 'possible_duplicate')
 
     def test_11_distinct_same_value_transactions_are_not_auto_merged(self):
         journal = self._next_journal('distinct-same-values')
@@ -545,7 +545,7 @@ class TestPatch4IdentityResolver(TransactionCase):
         self.assertIn(result['resolution_type'], ('possible_duplicate', 'identity_conflict', 'new'))
         self.assertNotEqual(result['resolution_type'], 'fingerprint_high')
 
-    def test_legacy_line_without_identity_can_match_high_confidence(self):
+    def test_legacy_line_without_identity_requires_review(self):
         journal = self._next_journal('legacy-high')
         meta = {
             'particulars': 'Client A',
@@ -566,8 +566,8 @@ class TestPatch4IdentityResolver(TransactionCase):
             self._tx('new_tx_legacy_001', tx_date='2026-08-12', amount=-1250.0, meta=meta, description='Invoice payment'),
         )
 
-        self.assertEqual(result['resolution_type'], 'fingerprint_high')
-        self.assertEqual(result['confidence'], 'high')
+        self.assertEqual(result['resolution_type'], 'possible_duplicate')
+        self.assertEqual(result['confidence'], 'medium')
         self.assertEqual(result['existing_statement_line_id'], line.id)
 
     def test_legacy_line_without_identity_not_strong_enough_is_not_high(self):

@@ -2,6 +2,7 @@
 import logging
 import time
 from datetime import datetime, timezone, timedelta
+from psycopg2 import IntegrityError
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError
 from ..utils.log_redaction import sanitize_log_value
@@ -11,11 +12,12 @@ from ..utils.log_redaction import sanitize_log_value
 # 500 pages × ~100 tx/page = 50 000 transactions — safely above any real account.
 MAX_PAGES = 500
 SYNC_LOCK_NAMESPACE = 781018
+DESTINATION_JOURNAL_LOCK_NAMESPACE = 781019
 DEFAULT_RECOVERY_OVERLAP_DAYS = 2
 DEFAULT_MAX_RECOVERY_DAYS = 7
 DEFAULT_MAX_RECOVERY_TRANSACTIONS = 500
 DEFAULT_MAX_RECOVERY_PAGES = 50
-RESOLVER_VERSION = 'patch4_phase3b_v1'
+RESOLVER_VERSION = 'akahu_exact_id_v2'
 
 _logger = logging.getLogger(__name__)
 
@@ -290,15 +292,33 @@ class AkahuSyncEngine(models.Model):
             return 'cursor_recovery'
         return 'first_sync'
 
-    def _try_acquire_journal_lock(self, journal_id):
-        """Acquire per-journal PostgreSQL advisory lock."""
-        self.env.cr.execute('SELECT pg_try_advisory_lock(%s, %s)', (SYNC_LOCK_NAMESPACE, int(journal_id)))
+    def _try_acquire_source_account_lock(self, source_account_id):
+        """Acquire a per-source-account transaction-scoped advisory lock.
+
+        One akahu.account row is mapped to one source journal. Locking its
+        stable Odoo row ID keeps reconnections serialized while allowing two
+        source accounts routed to the same destination journal to sync safely.
+        """
+        self.env.cr.execute('SELECT pg_try_advisory_xact_lock(%s, %s)', (SYNC_LOCK_NAMESPACE, int(source_account_id)))
         row = self.env.cr.fetchone()
         return bool(row and row[0])
 
-    def _release_journal_lock(self, journal_id):
-        """Release per-journal PostgreSQL advisory lock."""
-        self.env.cr.execute('SELECT pg_advisory_unlock(%s, %s)', (SYNC_LOCK_NAMESPACE, int(journal_id)))
+    def _release_source_account_lock(self, source_account_id):
+        """Transaction-scoped locks are released by PostgreSQL at commit/rollback."""
+        return None
+
+    def _try_acquire_destination_journal_lock(self, journal_id):
+        """Serialize routed journal writes until the transaction commits or rolls back."""
+        self.env.cr.execute(
+            'SELECT pg_try_advisory_xact_lock(%s, %s)',
+            (DESTINATION_JOURNAL_LOCK_NAMESPACE, int(journal_id)),
+        )
+        row = self.env.cr.fetchone()
+        return bool(row and row[0])
+
+    def _release_destination_journal_lock(self, journal_id):
+        """Transaction-scoped locks are released by PostgreSQL at commit/rollback."""
+        return None
 
     def _finalize_sync_run(self, sync_run, values):
         vals = dict(values)
@@ -497,9 +517,9 @@ class AkahuSyncEngine(models.Model):
         durable_recovery_checkpoint = False
 
         try:
-            lock_acquired = self._try_acquire_journal_lock(akahu_account.journal_id.id)
+            lock_acquired = self._try_acquire_source_account_lock(akahu_account.id)
             if not lock_acquired:
-                lock_error = _('A sync is already running for journal %s.') % akahu_account.journal_id.display_name
+                lock_error = _('A sync is already running for Akahu account %s.') % akahu_account.display_name
                 self._finalize_sync_run(sync_run, {
                     'status': 'partial',
                     'error_message': lock_error,
@@ -671,14 +691,7 @@ class AkahuSyncEngine(models.Model):
                 'recovery_overlap_days': sync_cfg['recovery_overlap_days'] if run_mode == 'recovery' else 0,
             })
 
-            existing_ids_by_journal = {}
             resolver = self.env['akahu.identity.resolver']
-
-            def _get_existing_ids_for_journal(journal):
-                journal_key = journal.id
-                if journal_key not in existing_ids_by_journal:
-                    existing_ids_by_journal[journal_key] = self._get_existing_akahu_ids(journal)
-                return existing_ids_by_journal[journal_key]
 
             pending_last_successful_date = self._normalize_datetime_utc(state.last_successful_transaction_date)
             pending_last_successful_tx_id = state.last_successful_transaction_id
@@ -714,6 +727,29 @@ class AkahuSyncEngine(models.Model):
                     raise
 
                 items = data.get('items', [])
+                _logger.info(
+                    'Akahu page received: journal=%s account=%s connection=%s count=%s',
+                    akahu_account.journal_id.id,
+                    sanitize_log_value(account_id),
+                    sanitize_log_value(state.current_akahu_connection_id),
+                    len(items),
+                )
+                for tx in items:
+                    tx_id = tx.get('_id') if isinstance(tx, dict) else None
+                    if not isinstance(tx_id, str) or not tx_id.strip():
+                        failure_reason = 'missing_transaction_id'
+                        _logger.warning(
+                            'Akahu missing transaction ID: journal=%s account=%s; page rejected without advancing checkpoint.',
+                            akahu_account.journal_id.id,
+                            sanitize_log_value(account_id),
+                        )
+                        raise UserError(_('Akahu returned a transaction without a valid _id. Page import stopped; checkpoint not advanced.'))
+                    tx_account_id = tx.get('_account')
+                    if tx_account_id and tx_account_id != account_id:
+                        raise UserError(_(
+                            'Akahu returned transaction %s for account %s while syncing account %s. '
+                            'Page import stopped; checkpoint not advanced.'
+                        ) % (tx_id, tx_account_id, account_id))
                 if run_mode == 'recovery':
                     max_recovery_transactions = sync_cfg['max_recovery_transactions']
                     if (total_fetched + len(items)) > max_recovery_transactions:
@@ -749,9 +785,17 @@ class AkahuSyncEngine(models.Model):
 
                         page_seen += 1
                         destination_journal = self._resolve_journal(tx, akahu_account)
-                        existing_identity = self._find_identity_for_journal_tx(destination_journal, tx_id)
+                        existing_identity = self._find_identity_for_journal_tx(akahu_account, tx_id)
 
-                        if existing_identity:
+                        if existing_identity and existing_identity.statement_line_id:
+                            candidate_line = self._find_statement_line_by_unique_import(
+                                akahu_account, destination_journal, tx_id,
+                            )
+                            if candidate_line and candidate_line != existing_identity.statement_line_id:
+                                raise UserError(_(
+                                    'Conflicting Akahu identities for transaction %s: the registry and '
+                                    'statement-line keys refer to different lines. Sync stopped for review.'
+                                ) % tx_id)
                             page_skipped_by_id += 1
                             decision_counts['exact_id'] += 1
                             _logger.info(
@@ -768,41 +812,21 @@ class AkahuSyncEngine(models.Model):
                             )
                             continue
 
-                        existing_ids = _get_existing_ids_for_journal(destination_journal)
-                        if tx_id in existing_ids:
-                            page_skipped_by_id += 1
-                            decision_counts['exact_id'] += 1
-                            _logger.info(
-                                'Akahu identity decision: unique_import_id replay skip for tx %s in journal %s',
-                                sanitize_log_value(tx_id),
-                                sanitize_log_value(destination_journal.id),
-                            )
-                            existing_line = self._find_statement_line_by_unique_import(destination_journal, tx_id)
-                            self._register_identity_for_transaction(
-                                destination_journal,
-                                akahu_account.company_id,
-                                tx,
-                                statement_line=existing_line,
-                                sync_run=sync_run,
-                                relation_type='exact_id',
-                                identity_match_type='exact_id',
-                                confidence='high',
-                                matched_fields=['akahu_transaction_id'],
-                                conflicting_fields=[],
-                                reason='unique_import_id_replay',
-                                incoming_akahu_account_id=akahu_account.akahu_account_id,
-                                incoming_akahu_connection_id=state.current_akahu_connection_id,
-                            )
-                            continue
-
                         resolution = resolver.resolve_transaction_identity(
                             destination_journal,
                             tx,
                             sync_state=state,
+                            source_account=akahu_account,
                             incoming_akahu_account_id=akahu_account.akahu_account_id,
                             incoming_akahu_connection_id=state.current_akahu_connection_id,
                         )
                         resolution_type = resolution.get('resolution_type') or 'new'
+                        # Similar metadata is not proof that different IDs are
+                        # the same transaction. Only exact ID or Akahu lineage
+                        # can suppress creation, including custom resolvers.
+                        if resolution_type == 'fingerprint_high':
+                            resolution = dict(resolution, resolution_type='possible_duplicate', confidence='medium')
+                            resolution_type = 'possible_duplicate'
                         if resolution_type not in decision_counts:
                             resolution_type = 'new'
                         decision_counts[resolution_type] += 1
@@ -815,7 +839,7 @@ class AkahuSyncEngine(models.Model):
                             sanitize_log_value(destination_journal.id),
                         )
 
-                        if resolution_type in ('lineage', 'fingerprint_high'):
+                        if resolution_type in ('exact_id', 'lineage'):
                             existing_line_id = resolution.get('existing_statement_line_id')
                             existing_line = self.env['account.bank.statement.line'].sudo().browse(existing_line_id) if existing_line_id else False
                             if not existing_line or not existing_line.exists():
@@ -830,8 +854,9 @@ class AkahuSyncEngine(models.Model):
                                     'reason': 'missing_existing_line_for_suppression',
                                 })
                             else:
-                                relation_type = 'migrated_from' if resolution_type == 'lineage' else 'fingerprint_high'
+                                relation_type = 'migrated_from' if resolution_type == 'lineage' else 'exact_id'
                                 self._register_identity_for_transaction(
+                                    akahu_account,
                                     destination_journal,
                                     akahu_account.company_id,
                                     tx,
@@ -846,22 +871,15 @@ class AkahuSyncEngine(models.Model):
                                     incoming_akahu_account_id=akahu_account.akahu_account_id,
                                     incoming_akahu_connection_id=state.current_akahu_connection_id,
                                 )
-                                self._claim_statement_line_identity(
-                                    existing_line,
-                                    destination_journal,
-                                    tx,
-                                    resolution_type=resolution_type,
-                                    confidence=resolution.get('confidence') or 'high',
-                                    reason=resolution.get('reason') or '',
-                                    incoming_akahu_account_id=akahu_account.akahu_account_id,
-                                    incoming_akahu_connection_id=state.current_akahu_connection_id,
-                                    sync_run=sync_run,
-                                )
-
                                 if resolution_type == 'lineage':
                                     page_skipped_lineage += 1
                                 else:
-                                    page_skipped_fingerprint += 1
+                                    page_skipped_by_id += 1
+                                _logger.info(
+                                    'Akahu skipped existing: tx=%s journal=%s account=%s match=%s line=%s',
+                                    sanitize_log_value(tx_id), destination_journal.id,
+                                    sanitize_log_value(account_id), resolution_type, existing_line.id,
+                                )
                                 continue
 
                         line, created = self._create_statement_line_with_identity(
@@ -879,6 +897,8 @@ class AkahuSyncEngine(models.Model):
                                 page_possible_duplicates += 1
                             elif resolution_type == 'identity_conflict':
                                 page_identity_conflicts += 1
+                        elif line:
+                            page_skipped_by_id += 1
                         else:
                             page_failed += 1
 
@@ -943,7 +963,7 @@ class AkahuSyncEngine(models.Model):
                         error_message = (
                             '%d of %d new transaction(s) on page %d failed to import; '
                             'cursor checkpoint not advanced for this page.'
-                        ) % (page_failed, len(new_transactions), page_count)
+                        ) % (page_failed, len(items), page_count)
                         failure_reason = 'page_import_failure'
                         _logger.error(
                             'Akahu sync: %s for account %s',
@@ -1091,7 +1111,7 @@ class AkahuSyncEngine(models.Model):
         finally:
             if lock_acquired:
                 try:
-                    self._release_journal_lock(akahu_account.journal_id.id)
+                    self._release_source_account_lock(akahu_account.id)
                 except Exception as lock_err:
                     _logger.warning(
                         'Failed to release advisory lock for journal %s: %s',
@@ -1102,31 +1122,19 @@ class AkahuSyncEngine(models.Model):
 
     # ── HELPERS ────────────────────────────────────────────────────────────────
 
-    def _get_existing_akahu_ids(self, journal):
-        """
-        Odoo 18 uses unique_import_id for deduplication — a native column
-        on account_bank_statement_line. We store the Akahu _id there directly.
-
-        C2 FIX: If the calling user cannot read this journal (multi-company
-        access rules) journal.id resolves to False, which turns the WHERE clause
-        into `journal_id = False`, matching nothing — so every transaction looks
-        new and gets re-imported on every cron run.  We raise explicitly so the
-        caller's error handler can log it rather than silently duplicating data.
-        """
-        if not journal.id:
-            raise UserError(_(
-                'Cannot deduplicate transactions: journal is not readable '
-                'by the current user. Ensure the sync runs with sudo() or '
-                'that the user has access to the journal.'
-            ))
-        self.env.cr.execute("""
-            SELECT unique_import_id FROM account_bank_statement_line
-            WHERE journal_id = %s
-              AND unique_import_id LIKE 'akahu-%%'
-        """, (journal.id,))
-        rows = self.env.cr.fetchall()
-        # Strip the 'akahu-' prefix to get back the raw Akahu _id
-        return {row[0].replace('akahu-', '', 1) for row in rows if row[0]}
+    def _get_existing_akahu_ids(self, source_account):
+        """Read IDs from the stable source-account identity registry."""
+        if not source_account or not source_account.id:
+            raise UserError(_('Cannot deduplicate transactions without a source Akahu account.'))
+        self.env['akahu.transaction.identity'].flush_model([
+            'source_account_id', 'akahu_transaction_id',
+        ])
+        Identity = self.env['akahu.transaction.identity'].sudo()
+        return set(Identity.search([
+            ('source_account_id', '=', source_account.id),
+            ('akahu_transaction_id', '!=', False),
+            ('statement_line_id', '!=', False),
+        ]).mapped('akahu_transaction_id'))
 
     def _dominant_identity_match_type(self, decision_counts):
         if not decision_counts:
@@ -1139,21 +1147,48 @@ class AkahuSyncEngine(models.Model):
                 dominant_count = value
         return dominant or False
 
-    def _find_identity_for_journal_tx(self, journal, tx_id):
-        return self.env['akahu.transaction.identity'].sudo().search([
-            ('journal_id', '=', journal.id),
-            ('akahu_transaction_id', '=', tx_id),
-        ], limit=1)
+    def _find_identity_for_journal_tx(self, source_account, tx_id):
+        return self.env['akahu.identity.resolver']._find_identity_by_tx_id(
+            source_account.journal_id.id, tx_id, source_account=source_account,
+        )
 
-    def _find_statement_line_by_unique_import(self, journal, tx_id):
-        if not tx_id:
-            return self.env['account.bank.statement.line']
-        return self.env['account.bank.statement.line'].sudo().search([
-            ('journal_id', '=', journal.id),
-            ('unique_import_id', '=', 'akahu-%s' % tx_id),
-        ], order='id desc', limit=1)
+    def _find_statement_line_by_unique_import(self, source_account, journal, tx_id):
+        return self.env['akahu.identity.resolver']._find_statement_line_by_tx_id(
+            journal.id, tx_id, source_account=source_account,
+        )
 
     def _create_statement_line_with_identity(
+        self,
+        akahu_account,
+        tx,
+        destination_journal,
+        sync_run,
+        resolution,
+        incoming_akahu_account_id=False,
+        incoming_akahu_connection_id=False,
+    ):
+        if not self._try_acquire_destination_journal_lock(destination_journal.id):
+            _logger.info(
+                'Akahu statement-line create deferred: destination journal lock busy; '
+                'account=%s journal=%s tx=%s',
+                sanitize_log_value(akahu_account.id), destination_journal.id,
+                sanitize_log_value((tx or {}).get('_id')),
+            )
+            return False, False
+        try:
+            return self._create_statement_line_with_identity_locked(
+                akahu_account,
+                tx,
+                destination_journal,
+                sync_run,
+                resolution,
+                incoming_akahu_account_id=incoming_akahu_account_id,
+                incoming_akahu_connection_id=incoming_akahu_connection_id,
+            )
+        finally:
+            self._release_destination_journal_lock(destination_journal.id)
+
+    def _create_statement_line_with_identity_locked(
         self,
         akahu_account,
         tx,
@@ -1167,11 +1202,26 @@ class AkahuSyncEngine(models.Model):
         savepoint_name = 'akahu_phase3b_%s' % ''.join(c if c.isalnum() else '_' for c in tx_id)[:40]
         self.env.cr.execute('SAVEPOINT %s' % savepoint_name)
         try:
+            existing_line = self._find_statement_line_by_unique_import(
+                akahu_account, destination_journal, tx.get('_id'),
+            )
+            if existing_line:
+                self.env.cr.execute('RELEASE SAVEPOINT %s' % savepoint_name)
+                return existing_line, False
             created = self._create_statement_lines(akahu_account, [tx])
             if created != 1:
+                # A concurrent importer may have won the SQL uniqueness race.
+                existing_line = self._find_statement_line_by_unique_import(
+                    akahu_account, destination_journal, tx.get('_id'),
+                )
+                if existing_line:
+                    self.env.cr.execute('RELEASE SAVEPOINT %s' % savepoint_name)
+                    return existing_line, False
                 raise UserError(_('Statement line creation failed for transaction %s') % tx_id)
 
-            line = self._find_statement_line_by_unique_import(destination_journal, tx.get('_id'))
+            line = self._find_statement_line_by_unique_import(
+                akahu_account, destination_journal, tx.get('_id'),
+            )
             if not line:
                 raise UserError(_('Created statement line could not be reloaded for transaction %s') % tx_id)
 
@@ -1190,7 +1240,8 @@ class AkahuSyncEngine(models.Model):
                 'medium' if resolution_type == 'possible_duplicate' else 'low' if resolution_type == 'identity_conflict' else 'none'
             )
 
-            self._register_identity_for_transaction(
+            identity = self._register_identity_for_transaction(
+                akahu_account,
                 destination_journal,
                 akahu_account.company_id,
                 tx,
@@ -1205,6 +1256,8 @@ class AkahuSyncEngine(models.Model):
                 incoming_akahu_account_id=incoming_akahu_account_id,
                 incoming_akahu_connection_id=incoming_akahu_connection_id,
             )
+            if not identity or identity.statement_line_id != line:
+                raise UserError(_('Akahu transaction identity registration failed; line creation rolled back.'))
 
             if resolution_type in ('possible_duplicate', 'identity_conflict'):
                 self._create_forensic_finding(
@@ -1221,6 +1274,8 @@ class AkahuSyncEngine(models.Model):
             return line, True
         except Exception as e:
             self.env.cr.execute('ROLLBACK TO SAVEPOINT %s' % savepoint_name)
+            self.env.invalidate_all(flush=False)
+            self.env.cr.execute('RELEASE SAVEPOINT %s' % savepoint_name)
             _logger.warning(
                 'Failed Phase 3B atomic create+identity for tx %s: %s',
                 sanitize_log_value(tx.get('_id')),
@@ -1248,6 +1303,7 @@ class AkahuSyncEngine(models.Model):
 
     def _register_identity_for_transaction(
         self,
+        source_account,
         journal,
         company,
         tx,
@@ -1268,10 +1324,16 @@ class AkahuSyncEngine(models.Model):
 
         Identity = self.env['akahu.transaction.identity'].sudo()
         existing = Identity.search([
-            ('journal_id', '=', journal.id),
             ('akahu_transaction_id', '=', tx_id),
         ], limit=1)
         if existing:
+            self.env['akahu.identity.resolver']._find_identity_by_tx_id(
+                journal.id, tx_id, source_account=source_account,
+            )
+            if statement_line and not existing.statement_line_id:
+                existing.write({'statement_line_id': statement_line.id})
+            if not existing.source_account_id:
+                existing.write({'source_account_id': source_account.id})
             self._refresh_identity_observation(
                 existing,
                 tx,
@@ -1292,6 +1354,7 @@ class AkahuSyncEngine(models.Model):
         vals = {
             'journal_id': journal.id,
             'company_id': company.id,
+            'source_account_id': source_account.id,
             'akahu_transaction_id': tx_id,
             'akahu_account_id': incoming_akahu_account_id or incoming_sig.get('akahu_account_id') or False,
             'akahu_connection_id': incoming_akahu_connection_id or incoming_sig.get('akahu_connection_id') or False,
@@ -1316,13 +1379,19 @@ class AkahuSyncEngine(models.Model):
             'forensic_note': reason or False,
         }
         try:
-            return Identity.create(vals)
-        except Exception:
+            with self.env.cr.savepoint():
+                return Identity.create(vals)
+        except IntegrityError:
             # Concurrent insertion may have created this identity row first.
-            return Identity.search([
-                ('journal_id', '=', journal.id),
+            existing = Identity.search([
                 ('akahu_transaction_id', '=', tx_id),
             ], limit=1)
+            if not existing:
+                raise
+            self.env['akahu.identity.resolver']._find_identity_by_tx_id(
+                journal.id, tx_id, source_account=source_account,
+            )
+            return existing
 
     def _claim_statement_line_identity(
         self,
@@ -1482,21 +1551,29 @@ class AkahuSyncEngine(models.Model):
         count = 0
 
         for tx in transactions:
-            # RISK-02 FIX: Savepoint names go directly into SQL without
-            # parameter binding. Sanitize by keeping only alphanumeric chars
-            # and underscores — Akahu IDs are currently alphanumeric but the
-            # format is not formally guaranteed.
-            raw_id = (tx.get('_id') or 'unknown')
-            safe_id = ''.join(c if c.isalnum() else '_' for c in raw_id)
-            savepoint = 'akahu_tx_%s' % safe_id[:50]  # also cap length
             try:
-                self.env.cr.execute('SAVEPOINT %s' % savepoint)
-                line_vals = self._map_transaction_to_statement_line(tx, akahu_account)
-                BankLine.create(line_vals)
-                self.env.cr.execute('RELEASE SAVEPOINT %s' % savepoint)
+                with self.env.cr.savepoint():
+                    line_vals = self._map_transaction_to_statement_line(tx, akahu_account)
+                    existing = self._find_statement_line_by_unique_import(
+                        akahu_account,
+                        self.env['account.journal'].browse(line_vals['journal_id']), tx.get('_id'),
+                    )
+                    if existing:
+                        _logger.info(
+                            'Akahu skipped before create: tx=%s journal=%s account=%s line=%s',
+                            sanitize_log_value(tx.get('_id')), line_vals['journal_id'],
+                            sanitize_log_value(line_vals['akahu_account_id']), existing.id,
+                        )
+                        continue
+                    line = BankLine.create(line_vals)
+                    _logger.info(
+                        'Akahu created: tx=%s journal=%s account=%s connection=%s line=%s',
+                        sanitize_log_value(tx.get('_id')), line_vals['journal_id'],
+                        sanitize_log_value(line_vals['akahu_account_id']),
+                        sanitize_log_value(line_vals['akahu_connection_id']), line.id,
+                    )
                 count += 1
             except Exception as e:
-                self.env.cr.execute('ROLLBACK TO SAVEPOINT %s' % savepoint)
                 _logger.warning(
                     'Failed to create statement line for tx %s (savepoint rolled back): %s',
                     sanitize_log_value(tx.get('_id')),
@@ -1517,7 +1594,11 @@ class AkahuSyncEngine(models.Model):
           transaction_type  → Akahu tx type (CARD, TRANSFER etc.)
           foreign_currency_id / amount_currency → for USD/AUD transactions
         """
-        tx_id = tx.get('_id', '')
+        tx_id = tx.get('_id')
+        if not isinstance(tx_id, str) or not tx_id.strip():
+            _logger.warning('Akahu missing transaction ID during mapping: journal=%s account=%s',
+                            akahu_account.journal_id.id, sanitize_log_value(akahu_account.akahu_account_id))
+            raise UserError(_('Cannot import an Akahu transaction without a valid _id.'))
         date_str = tx.get('date', '')
         description = tx.get('description') or tx.get('type') or _('Akahu Transaction')
         amount = float(tx.get('amount', 0.0))
@@ -1540,6 +1621,13 @@ class AkahuSyncEngine(models.Model):
 
         # Route to correct journal (credit card vs bank)
         resolved_journal = self._resolve_journal(tx, akahu_account)
+        state = self.env['akahu.sync.state'].sudo().search([
+            ('journal_id', '=', akahu_account.journal_id.id),
+        ], limit=1)
+        signature = self.env['akahu.identity.resolver']._build_incoming_signature(
+            resolved_journal, tx,
+            incoming_akahu_account_id=akahu_account.akahu_account_id,
+        )
 
         vals = {
             'journal_id': resolved_journal.id,
@@ -1549,7 +1637,17 @@ class AkahuSyncEngine(models.Model):
             'partner_name': meta.get('other_account') or False,
             'company_id': akahu_account.company_id.id,
             # Odoo 18 native deduplication field — prefix with 'akahu-' to namespace it
-            'unique_import_id': 'akahu-%s' % tx_id,
+            'unique_import_id': 'akahu-src-%s-%s' % (akahu_account.id, tx_id),
+            'akahu_transaction_id': tx_id,
+            'akahu_source_account_id': akahu_account.id,
+            'akahu_account_id': signature['akahu_account_id'] or False,
+            'akahu_connection_id': signature['akahu_connection_id'] or state.current_akahu_connection_id or False,
+            'akahu_migrated_from': tx.get('_migrated') or False,
+            'akahu_migrated_account': tx.get('_migrated_account') or False,
+            'akahu_transaction_fingerprint': signature['legacy_fingerprint'] or False,
+            'akahu_identity_match_type': 'new',
+            'akahu_identity_confidence': 'high',
+            'akahu_identity_last_seen_at': fields.Datetime.now(),
         }
 
         # BUG-03 FIX: `transaction_type` only exists in Odoo Enterprise
