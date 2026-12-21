@@ -1,4 +1,4 @@
-# Akahu transaction import identity — 18.0.1.8.4
+# Akahu transaction import identity — 18.0.1.8.5
 
 ## Confirmed code findings
 
@@ -66,14 +66,18 @@ are unavailable locally, so the precise identity relationship of the reported
 
 1. Use a disposable Odoo 18 database or a controlled staging copy first. Do not
    run the tests against live bank credentials or production accounting data.
-2. Deploy this addon and upgrade `nz_bank_reconciliation` to `18.0.1.8.4` with the
+2. Deploy this addon and upgrade `nz_bank_reconciliation` to `18.0.1.8.5` with the
    server's usual Odoo configuration and complete addon paths.
 3. The pre-migration hook performs read-only conflict checks first and stops on
-  conflicting explicit/import IDs, duplicate global IDs, or ambiguous
-  account aliases or unresolved historical provenance. Only after checks pass
+  conflicting explicit/import IDs, duplicate global IDs, or multiple possible
+  account aliases. Historical records with no provable source remain unresolved
+  instead of blocking the upgrade. Only after checks pass
   does it remove obsolete .8.3 journal-scoped constraints. Post-migration links
   registry rows only when a stored remote account ID or linked statement line
-  uniquely identifies the stable source. Accounting rows are not updated.
+  uniquely identifies the stable source. Accounting rows are not updated. If a
+  later sync encounters an unresolved transaction ID or legacy import key, it
+  stops that sync for manual review without advancing the failing checkpoint;
+  it does not guess the source or silently import or suppress the transaction.
 4. Confirm the new uniqueness constraint was installed before enabling scheduled
    sync. Restart Odoo workers so they all load the updated importer.
 5. Run the tests with Odoo's runner, selecting:

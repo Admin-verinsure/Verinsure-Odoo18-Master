@@ -176,19 +176,21 @@ class AkahuIdentityResolver(models.AbstractModel):
             ('akahu_transaction_id', '=', akahu_transaction_id),
         ], limit=1)
         if source_account and identity:
-            owner = identity.source_account_id or identity.statement_line_id.akahu_source_account_id
+            line = identity.statement_line_id
+            owners = identity.source_account_id | line.akahu_source_account_id
             aliases = self._source_account_aliases(source_account)
-            if owner and owner != source_account:
+            if owners and (len(owners) != 1 or owners != source_account):
                 raise UserError(_(
-                    'Akahu transaction ID %s is already registered to a different source account.'
-                ) % akahu_transaction_id)
-            if not owner and not (
-                (identity.akahu_account_id and identity.akahu_account_id in aliases)
-                or (identity.statement_line_id and identity.statement_line_id.akahu_account_id in aliases)
-            ):
+                    'Akahu transaction ID %s is already registered to a different source account '
+                    'or has conflicting source-account evidence (identity %s, statement line %s). '
+                    'Sync stopped for manual review.'
+                ) % (akahu_transaction_id, identity.id, line.id or _('none')))
+            remote_ids = {value for value in (identity.akahu_account_id, line.akahu_account_id) if value}
+            if (not owners and not remote_ids) or (remote_ids and not remote_ids.issubset(aliases)):
                 raise UserError(_(
-                    'Akahu transaction ID %s has an unresolved historical source account; sync stopped for review.'
-                ) % akahu_transaction_id)
+                    'Akahu transaction ID %s has an unresolved historical source account or conflicting remote account evidence '
+                    '(identity %s, statement line %s); sync stopped for manual review.'
+                ) % (akahu_transaction_id, identity.id, line.id or _('none')))
         return identity
 
     def _source_account_aliases(self, source_account):
@@ -205,6 +207,7 @@ class AkahuIdentityResolver(models.AbstractModel):
                 identity.akahu_account_id,
                 identity.first_seen_akahu_account_id,
                 identity.last_seen_akahu_account_id,
+                identity.statement_line_id.akahu_account_id,
             ) if v)
         scoped_lines = self.env['account.bank.statement.line'].sudo().search([
             ('akahu_source_account_id', '=', source_account.id),
@@ -237,17 +240,25 @@ class AkahuIdentityResolver(models.AbstractModel):
         other_identities = self.env['akahu.transaction.identity'].sudo().search([
             ('source_account_id', '!=', False),
             ('source_account_id', '!=', source_account.id),
-            '|', '|',
+            '|', '|', '|',
             ('akahu_account_id', 'in', sorted(aliases)),
             ('first_seen_akahu_account_id', 'in', sorted(aliases)),
             ('last_seen_akahu_account_id', 'in', sorted(aliases)),
+            ('statement_line_id.akahu_account_id', 'in', sorted(aliases)),
         ])
         for identity in other_identities:
             other_ids.update(v for v in (
                 identity.akahu_account_id,
                 identity.first_seen_akahu_account_id,
                 identity.last_seen_akahu_account_id,
+                identity.statement_line_id.akahu_account_id,
             ) if v)
+        other_lines = self.env['account.bank.statement.line'].sudo().search([
+            ('akahu_source_account_id', '!=', False),
+            ('akahu_source_account_id', '!=', source_account.id),
+            ('akahu_account_id', 'in', sorted(aliases)),
+        ])
+        other_ids.update(other_lines.mapped('akahu_account_id'))
         return aliases - other_ids
 
     def _find_statement_line_by_tx_id(self, journal_id, tx_id, source_account=False):
@@ -318,8 +329,9 @@ class AkahuIdentityResolver(models.AbstractModel):
             )
             if wrong_source_legacy:
                 raise UserError(_(
-                    'Legacy Akahu import key for transaction %s points to a different or unresolved source account.'
-                ) % tx_id)
+                    'Legacy Akahu import key for transaction %s points to statement line(s) %s '
+                    'with a different or unresolved source account; sync stopped for manual review.'
+                ) % (tx_id, ', '.join(map(str, wrong_source_legacy.ids))))
         legacy_id_conflicts = legacy.filtered(
             lambda line: line.akahu_transaction_id and line.akahu_transaction_id != tx_id
         )
