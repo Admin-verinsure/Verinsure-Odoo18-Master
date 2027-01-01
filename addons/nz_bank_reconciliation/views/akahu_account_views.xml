@@ -46,15 +46,15 @@
                          invisible="api_connection_status != 'auth_failed' and api_connection_status != 'disconnected'">
                         <i class="fa fa-exclamation-circle me-2"/>
                         <strong>Akahu API is not connected.</strong>
-                        Bank-account status below is the last status confirmed by Akahu; it was not changed by this authentication failure.
+                        Akahu Status is shown as inactive until the connection is verified; the last confirmed bank-account status is preserved.
                         Reconnect or correct the App ID, permissions, or User Access Token.
                         <div invisible="not status_error_message"><field name="status_error_message" readonly="1"/></div>
                     </div>
                     <div class="alert alert-warning" role="alert"
-                         invisible="api_connection_status != 'unknown' and api_connection_status != 'error'">
+                        invisible="api_connection_status != 'unknown' and api_connection_status != 'error'">
                         <i class="fa fa-exclamation-triangle me-2"/>
                         <strong>Akahu connection could not be verified.</strong>
-                        The last confirmed bank-account status is preserved and may be stale.
+                        Akahu Status is shown as inactive until the connection is verified; the last confirmed bank-account status is preserved and may be stale.
                         <div invisible="not status_error_message"><field name="status_error_message" readonly="1"/></div>
                     </div>
 
@@ -78,11 +78,11 @@
                             <field name="akahu_formatted_account"/>
                             <field name="akahu_account_name"/>
                             <field name="akahu_account_id"/>
-                            <field name="akahu_status"
+                            <field name="display_akahu_status"
                                    widget="badge"
-                                decoration-success="akahu_status == 'ACTIVE' and api_connection_status == 'connected'"
-                                   decoration-danger="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED'"
-                                decoration-warning="akahu_status == 'UNKNOWN' or (akahu_status == 'ACTIVE' and api_connection_status != 'connected')"/>
+                                decoration-success="display_akahu_status == 'ACTIVE'"
+                                decoration-danger="display_akahu_status in ['INACTIVE', 'DISCONNECTED']"
+                                decoration-warning="display_akahu_status == 'UNKNOWN'"/>
                             <field name="api_connection_status"
                                 widget="badge"
                                 decoration-success="api_connection_status == 'connected'"
@@ -129,11 +129,12 @@
                 <field name="akahu_formatted_account"/>
                 <field name="journal_id"/>
 
-                <field name="akahu_status"
+                 <field name="akahu_status" column_invisible="True"/>
+                 <field name="display_akahu_status"
                        widget="badge"
-                      decoration-success="akahu_status == 'ACTIVE' and api_connection_status == 'connected'"
-                       decoration-danger="akahu_status == 'INACTIVE' or akahu_status == 'DISCONNECTED'"
-                      decoration-warning="akahu_status == 'UNKNOWN' or (akahu_status == 'ACTIVE' and api_connection_status != 'connected')"/>
+                       decoration-success="display_akahu_status == 'ACTIVE'"
+                       decoration-danger="display_akahu_status in ['INACTIVE', 'DISCONNECTED']"
+                       decoration-warning="display_akahu_status == 'UNKNOWN'"/>
                   <field name="api_connection_status"
                       widget="badge"
                       decoration-success="api_connection_status == 'connected'"

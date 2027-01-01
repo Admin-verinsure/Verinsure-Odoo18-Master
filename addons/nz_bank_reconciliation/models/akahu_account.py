@@ -103,6 +103,14 @@ class AkahuAccount(models.Model):
         ('unknown', 'Connection Unverified'),
         ('error', 'Connection Error'),
     ], string='API Connection', default='untested', readonly=True, copy=False)
+    display_akahu_status = fields.Selection([
+        ('ACTIVE', 'Active'),
+        ('INACTIVE', 'Inactive'),
+        ('DISCONNECTED', 'Disconnected'),
+        ('UNKNOWN', 'Unknown'),
+    ], string='Akahu Status', compute='_compute_display_akahu_status',
+       help='Shown as inactive when the API connection is not verified. '
+            'The last status confirmed by Akahu is preserved separately.')
     api_last_checked = fields.Datetime(string='API Connection Last Checked', readonly=True, copy=False)
     status_last_checked = fields.Datetime(string='Account Status Last Verified', readonly=True, copy=False)
     status_error_code = fields.Integer(string='Last API HTTP Status', readonly=True, copy=False)
@@ -177,6 +185,15 @@ class AkahuAccount(models.Model):
         return account.credential_id._get_user_access_token()
 
     # ── Computed ──────────────────────────────────────────────────────────────
+    @api.depends('akahu_status', 'api_connection_status')
+    def _compute_display_akahu_status(self):
+        for rec in self:
+            rec.display_akahu_status = (
+                (rec.akahu_status or 'UNKNOWN')
+                if rec.api_connection_status == 'connected'
+                else 'INACTIVE'
+            )
+
     @api.depends('bank_name', 'akahu_account_name', 'akahu_formatted_account')
     def _compute_name(self):
         for rec in self:

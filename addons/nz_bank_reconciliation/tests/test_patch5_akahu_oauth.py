@@ -425,6 +425,28 @@ class TestPatch5AkahuOAuth(TransactionCase):
             'status': status,
         }]}
 
+    def test_display_status_follows_connection_without_overwriting_bank_status(self):
+        account = self._make_account('display_status')
+        account.write({'akahu_status': 'ACTIVE', 'api_connection_status': 'connected'})
+        self.assertEqual(account.display_akahu_status, 'ACTIVE')
+
+        for connection_status in ('untested', 'auth_failed', 'disconnected', 'unknown', 'error'):
+            with self.subTest(connection_status=connection_status):
+                account.write({'api_connection_status': connection_status})
+                self.assertEqual(account.display_akahu_status, 'INACTIVE')
+                self.assertEqual(account.akahu_status, 'ACTIVE')
+
+        account.write({'api_connection_status': 'connected'})
+        self.assertEqual(account.display_akahu_status, 'ACTIVE')
+        for bank_status in ('INACTIVE', 'DISCONNECTED', 'UNKNOWN'):
+            with self.subTest(bank_status=bank_status):
+                account.write({'akahu_status': bank_status})
+                self.assertEqual(account.display_akahu_status, bank_status)
+                account.write({'api_connection_status': 'unknown'})
+                self.assertEqual(account.display_akahu_status, 'INACTIVE')
+                account.write({'api_connection_status': 'connected'})
+                self.assertEqual(account.display_akahu_status, bank_status)
+
     def test_invalid_app_id_marks_auth_failed_not_bank_inactive(self):
         account = self._make_account('bad_app')
         account.write({'akahu_account_id': 'acc_bad_app', 'akahu_status': 'ACTIVE'})
@@ -447,6 +469,7 @@ class TestPatch5AkahuOAuth(TransactionCase):
         self.assertTrue(self.credential._get_user_access_token())
         self.assertEqual(account.api_connection_status, 'auth_failed')
         self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertEqual(account.display_akahu_status, 'INACTIVE')
         self.assertEqual(account.status_error_code, 401)
 
     def test_refresh_403_marks_auth_failed_not_bank_inactive(self):
@@ -470,6 +493,7 @@ class TestPatch5AkahuOAuth(TransactionCase):
         self.assertEqual(result['params']['type'], 'danger')
         self.assertEqual(account.api_connection_status, 'unknown')
         self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertEqual(account.display_akahu_status, 'INACTIVE')
         self.assertEqual(account.status_error_code, 429)
 
     def test_refresh_500_marks_unknown_not_inactive(self):
@@ -556,6 +580,14 @@ class TestPatch5AkahuOAuth(TransactionCase):
         self.assertEqual(result['params']['type'], 'warning')
         self.assertEqual(account.api_connection_status, 'unknown')
         self.assertEqual(account.akahu_status, 'ACTIVE')
+        self.assertEqual(account.display_akahu_status, 'INACTIVE')
+        self.assertEqual(account.sync_cursor, 'cursor_unchanged')
+
+        payload = self._valid_accounts_payload('acc_missing', 'ACTIVE')
+        with mock.patch('requests.get', return_value=self._api_response(200, payload=payload)):
+            account.action_refresh_account_info()
+        self.assertEqual(account.api_connection_status, 'connected')
+        self.assertEqual(account.display_akahu_status, 'ACTIVE')
         self.assertEqual(account.sync_cursor, 'cursor_unchanged')
 
     def test_incomplete_sync_never_returns_success(self):
